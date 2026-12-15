@@ -6,6 +6,21 @@ one or more *ranks*, cards of the same family that split the model by tensor par
 an **aux device**: a second card of a *different* architecture, with its own kernel library, beside the
 rank's card. The rank's card runs the model. The aux device runs some of its work on its own stream.
 
+> **Status of the 2.9.0 port (2026-12-14): built and host-tested only, not yet run on a GPU.** The fork
+> was merged onto upstream 2.9.0, and the MoE aux path was re-done on 2.9's per-cohort expert GEMMs
+> and upstream's expert relabelling. It builds for `gfx1201;gfx1151`, and the host test suite passes,
+> except for tests that need a gfx12 card to be present. Nobody has run it on an R9700 + 8060S yet.
+> The last GPU-validated fork build is tag `v2.3.0` (github `main` up to `cae3d6e7`). Check these
+> first, against a 2.3.0 build:
+>
+> 1. KLD against R9700-alone. 2.3.0 gave 0.0367 on the docs corpus with `kld-top 256`.
+> 2. Greedy output with `RADIANCE_AUX_PERM`, then a fleet park/restore of Flash-Next, then the same
+>    prompt again.
+> 3. Prefill at 3K / 15K / 60K and decode, with `aux-split: 180`.
+> 4. Prompt lengths just past the 64-row cuts, and a prefill step with a prefix-cache checkpoint
+>    inside it.
+> 5. `halo_selftest` (now `r4d_selftest` run against libhalo) and the start-up fault rate below.
+
 The setup this was built for is a Strix Halo machine with an external GPU:
 
 | role | card | arch | kernels | memory |
@@ -134,7 +149,7 @@ All of these are fork-only. Defaults are what the fleet runs.
 | `RADIANCE_AUXPIPE_NOQP` / `RADIANCE_AUXPIPE_NOPRE` | unset | Turn off per-piece attention, or the early projections, in the aux pipe. For debugging. |
 | `RADIANCE_AUX_MOE_OFF` | unset | Keeps the aux device loaded but runs the MoE on the rank's card. For debugging. |
 | `RADIANCE_AUX_NOCHAIN` | unset | Turns off chained launches beside an aux device. |
-| `HALO_MOE_I8` | `1` | `libhalo`: the w4nl expert down projection against an int8 activation runs on int8 WMMA, with the codebook at libr4d's int8 levels. That is 17-22% faster than f16 at the kernel. `0` selects the exact f16 levels and upstream's T ≤ 4 decode GEMV. |
+| `HALO_MOE_I8` | `1` | `libhalo`: the w4nl expert down projection against an int8 activation runs on int8 WMMA, with the codebook at libr4d's int8 levels. That is 17-22% faster than f16 at the kernel. `0` selects the exact f16 levels and upstream's T ≤ 4 decode GEMV. Upstream's own int8-*expert* path (`W4 5`, IQ8R experts) is separate, and the toggle does not change it. |
 
 ## The iGPU alone
 
@@ -180,19 +195,39 @@ and long corpora.
   split at the checkpoint, because the aux card can't read the routed GEMMs' `split` operand. This
   matches the rank card's arithmetic for a step that ends at the checkpoint.
 - One aux card per process. A fleet can hold several models, but only those that set `aux-device`
-  use the card.
+  use the card. Since 2.9 upstream's fleet also lists the iGPU as a card. The fork refuses a model
+  whose `cards:` names another model's aux card, and leaves the aux card out of the pool that
+  unpinned models are placed on.
+- 2.9 port, `libhalo`: upstream's int8-expert gate_up kernel for long K (`W4 5`, used by IQ8R
+  containers) is built in the fork's form, where the kernel is the body. It takes 208 VGPRs where
+  upstream's takes 182 (occupancy 7 instead of 8). This matters only for int8-expert models on the
+  8060S, and has not been measured.
 
 ## For plugin authors
 
-The fork adds these to the plugin ABI (`abi/rad_runtime.h`, upstream's ABI 44), so the arch plugins
-here need this fork's core:
+The fork adds these functions to the plugin ABI (`abi/rad_builder.h`, `abi/rad_runtime.h`), on top
+of upstream's ABI 50. It adds no struct fields, so the layout fingerprint is upstream's. The arch
+plugins here need this fork's core:
 
 - `rad_aux_device`, `rad_aux_split`, `rad_aux_window`
 - `rad_buf_aux_local`
 - `rad_lane_mark`, `rad_lane_wait_mark`, `rad_lane_stream`
 
+(`rad_weights_epoch` is gone since the 2.9 port. Hot-first uses upstream's `expert_ids` and
+`rad_weight_row_order`.)
+
 An aux op is issued on lane 2, the aux card's stream. Buffers the aux card reads must be in the host
 domain, because it never reads the rank's VRAM.
+
+## Kernel checks
+
+Upstream folded libhalo's selftest into `r4d_selftest` (`bin/halo_selftest` is a symlink to it). The
+fork's old `--moetp1 --perfmoeiqr` shape, Flash-Next's whole-expert gate_up as the aux card runs it,
+is now an environment choice:
+
+```sh
+R4D_PERF_IQR_SHAPE=flashtp1 build/bin/halo_selftest --perfmoeiqr 4096 20 320 5 0 8
+```
 
 ## Keeping up with upstream
 
@@ -204,4 +239,6 @@ git fetch upstream && git merge upstream/main
 ```
 
 Upstream changes to `libhalo/halo_moe_gemm_q.hip`, `arch/common/rad_block_moe_q.h`,
-`arch/qwen4exp_fp8/` and `core/engine_bringup.cpp` are where conflicts usually show up.
+`arch/qwen4exp_fp8/`, `core/engine_bringup.cpp`, `core/engine_load.cpp` and `core/config.cpp` (the
+option table) are where conflicts usually show up. Before merging, run a trial merge:
+`git merge-tree --write-tree --name-only HEAD upstream/main`.
