@@ -6,7 +6,8 @@
  * card is visible. */
 #include "rad_abi.h"
 #include "rad_plugin.h"
-#include <hip/hip_runtime.h>
+#include "device_test_util.h"
+#include "plugin_loader.h"
 
 #include <algorithm>
 #include <cmath>
@@ -14,37 +15,19 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
 #include <random>
 #include <string>
 #include <vector>
 
 namespace {
 
+using rad_devtest::Device;
+using rad_devtest::hipcheck;
+
 constexpr int HD = 128, BS = 16, E = 1024;
 
 std::mt19937 rng(91);
 float nrm() { static std::normal_distribution<float> d(0.f, 1.f); return d(rng); }
-
-void hipcheck(hipError_t e, const char* what) {
-    if (e != hipSuccess) { std::fprintf(stderr, "HIP %s: %s\n", what, hipGetErrorString(e)); std::exit(1); }
-}
-
-/* A device copy of a host vector, freed with the object. */
-template <class T> struct Device {
-    T* p = nullptr;
-    size_t n = 0;
-    explicit Device(const std::vector<T>& v) : n(v.size()) {
-        hipcheck(hipMalloc(&p, std::max<size_t>(n, 1) * sizeof(T)), "malloc");
-        hipcheck(hipMemcpy(p, v.data(), n * sizeof(T), hipMemcpyHostToDevice), "h2d");
-    }
-    ~Device() { (void)hipFree(p); }
-    std::vector<T> get() const {
-        std::vector<T> v(n);
-        hipcheck(hipMemcpy(v.data(), p, n * sizeof(T), hipMemcpyDeviceToHost), "d2h");
-        return v;
-    }
-};
 
 struct Case {
     const char* name;
@@ -61,6 +44,7 @@ struct Case {
     bool scratch = false;
     int dr = 16;          /* d_rel: 16 takes the kernels' WMMA bias, other widths the scalar one */
     int want_splits_halo = -2;  /* libhalo's count where its split rule differs; -2: want_splits */
+    int q_bound = 0;      /* frozen band ceiling for ragged Q, if different from live */
 };
 
 /* Every operand of one case on the host: the same values feed both plugins. */
@@ -178,7 +162,7 @@ int launch(const Case& c, const Data& d, const Bufs& b, int (*fn)(const RadArgs*
 
     Params P;
     const int qmax = *std::max_element(c.qlen.begin(), c.qlen.end());
-    P.i("q_len", c.cu ? qmax : c.qlen[0]);
+    P.i("q_len", c.q_bound ? c.q_bound : c.cu ? qmax : c.qlen[0]);
     P.i("head_dim", HD); P.i("gqa", c.gqa); P.i("block_size", BS); P.i("causal", 1);
     P.i("window", c.window); P.s("q_dtype", "bf16"); P.s("kv_dtype", c.i8 ? "i8" : "bf16");
     P.i("n_head", d.nh); P.i("max_seqs", d.n_seq); P.i("d_rel", DR); P.i("extent", E);
@@ -195,18 +179,6 @@ int launch(const Case& c, const Data& d, const Bufs& b, int (*fn)(const RadArgs*
     a.kv_used_max_h = c.used;
     a.wgp_count = c.wgps;
     return fn(&a, nullptr);
-}
-
-/* A row of a plugin by its name in the kernel table. */
-int (*find_row(void* h, const char* name))(const RadArgs*, RadStream) {
-    auto count = reinterpret_cast<int (*)(void)>(dlsym(h, "rad_kernel_count"));
-    auto at = reinterpret_cast<const RadKernelInfo* (*)(int)>(dlsym(h, "rad_kernel_at"));
-    if (!count || !at) return nullptr;
-    for (int i = 0; i < count(); ++i) {
-        const RadKernelInfo* k = at(i);
-        if (k && std::strcmp(k->name, name) == 0) return k->launch;
-    }
-    return nullptr;
 }
 
 /* rel_l2 of the device's output against libref's, in f32. */
@@ -233,13 +205,14 @@ int main(int argc, char** argv) {
      * kernel's and are not checked. */
     const std::string pfx = argc > 3 ? argv[3] : "r4d";
     const bool no_packed = argc > 4 && std::strcmp(argv[4], "--no-packed") == 0;
-    int ndev = 0;
-    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev < 1) { std::printf("no card visible: skipped\n"); return 77; }
+    if (int skip = rad_devtest::require_hip_device(argv[1])) return skip;
 
-    void* hr4d = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
-    void* href = dlopen(argv[2], RTLD_NOW | RTLD_LOCAL);
-    if (!hr4d || !href) { std::fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+    KernelPlugin r4d, ref;
+    if (!rad_devtest::open_r4d_and_ref(r4d, ref, argv[1], argv[2])) return 1;
 
+    /* Variants 2 and 3 of the compact band take more splits than the pinned 8. */
+    const char* ve = std::getenv("RADIANCE_REL_VARIANT");
+    const int adaptive_splits = ve && std::atoi(ve) >= 2 ? -1 : 8;
     const std::vector<Case> cases = {
         { "decode 1500 keys, gqa 3, full (extent 1024)", { 1 }, { 1500 }, 1, 3, 0, E },
         { "decode 1500 keys, gqa 3, window 1024", { 1 }, { 1500 }, 1, 3, 1024, E },
@@ -280,6 +253,38 @@ int main(int argc, char** argv) {
         /* Over 64 columns: the packed verify's largest block where a library sizes it to them. */
         { "packed verify 12 rows, gqa 8 (96 columns), split", { 12 }, { 3000 }, 1, 8, 0, E,
           true, true, 0, 0, 3000, 262144, 32, -1, true },
+        /* Use a decode context bucket with unequal live spans to exercise the four-way merge. */
+        { "packed long verify, 8 x 8 rows, i8", std::vector<int>(8, 8),
+          { 199, 173, 252, 128, 160, 178, 197, 233 }, 8, 3, 0, E,
+          true, true, 0, 0, 45000, 262144, 32, 4, true },
+        { "long adaptive verify, 1 to 3 rows, i8", { 1, 2, 3, 3, 1, 2, 2, 3 },
+          { 199, 173, 252, 128, 160, 178, 197, 233 }, 8, 3, 0, E,
+          true, true, 0, 0, 45000, 262144, 32, adaptive_splits, true, 16, -1, 8 },
+        /* The compact band at realistic lengths (a span over 8192, 8 sequences x 8 KV heads, gqa 3),
+         * for every RADIANCE_REL_VARIANT: contexts well past the bias extent, one- and two-wave
+         * rows, a ragged tail and a context ending inside a tile. Run once a variant; the split count
+         * is not pinned because variants 2 and 3 change it. */
+        { "compact band, 8 x Q2 over 12000-14000 keys, i8", std::vector<int>(8, 2),
+          { 12000, 12500, 13000, 13500, 14000, 12100, 12700, 13300 }, 8, 3, 0, E,
+          true, true, 0, 0, 14000, 262144, 32, -1, true, 16, -1, 8 },
+        { "compact band, ragged Q1..Q8 over 9000-16400 keys, i8", { 1, 2, 3, 4, 5, 6, 7, 8 },
+          { 9000, 11111, 16400, 10001, 15999, 12345, 9999, 14321 }, 8, 3, 0, E,
+          true, true, 0, 0, 16400, 262144, 32, -1, true, 16, -1, 8 },
+        /* One and two sequences over long spans: the rows RADIANCE_REL_COMPACT_MIN=1 moves onto the compact
+         * band (and, with RADIANCE_REL_VARIANT, onto the direct kernel). Unset, they take the paths they always
+         * did; Q2 and Q3 stay on the decode kernel either way. */
+        { "one conversation, Q8 over 60000 keys, i8", { 8 }, { 60000 }, 8, 3, 0, E,
+          true, true, 0, 0, 60000, 262144, 32, -1, true, 16, -1, 8 },
+        { "one conversation, Q5 over 95003 keys, i8", { 5 }, { 95003 }, 8, 3, 0, E,
+          true, true, 0, 0, 95003, 262144, 32, -1, true, 16, -1, 8 },
+        { "one conversation, Q2 over 30000 keys, i8", { 2 }, { 30000 }, 8, 3, 0, E,
+          true, true, 0, 0, 30000, 262144, 32, -1, true, 16, -1, 8 },
+        { "one conversation, Q3 over 47111 keys, i8", { 3 }, { 47111 }, 8, 3, 0, E,
+          true, true, 0, 0, 47111, 262144, 32, -1, true, 16, -1, 8 },
+        { "one conversation, Q8 over 40001 keys, i8, even rows", { 8 }, { 40001 }, 8, 3, 0, E,
+          true, false, 0, 0, 40001, 262144, 32, -1, true },
+        { "two conversations, Q3 and Q8 over 50000 and 20011 keys, i8", { 3, 8 }, { 50000, 20011 }, 8, 3, 0, E,
+          true, true, 0, 0, 50000, 262144, 32, -1, true, 16, -1, 8 },
     };
 
     int fails = 0;
@@ -287,18 +292,18 @@ int main(int argc, char** argv) {
     for (const Case& c : cases) {
         const Data d = make(c);
         /* libref's answer on the host buffers. */
-        int (*ref_fn)(const RadArgs*, RadStream) = find_row(href, "ref_attn_paged_rel");
-        if (!ref_fn) { std::fprintf(stderr, "libref has no ref_attn_paged_rel\n"); return 1; }
+        const RadKernelInfo* ref_k = ref.row("ref_attn_paged_rel");
+        if (!ref_k || !ref_k->launch) { std::fprintf(stderr, "libref has no ref_attn_paged_rel\n"); return 1; }
         std::vector<uint16_t> ref_out(d.out.size(), 0);
         Bufs hb{ d.q.data(), c.i8 ? (const void*)d.kvi.data() : (const void*)d.kvb.data(), d.bt.data(),
                  d.su.data(), c.cu ? (const void*)d.cu.data() : nullptr, d.r.data(), d.rp.data(),
                  d.sk.data(), ref_out.data() };
-        if (launch(c, d, hb, ref_fn) != RAD_OK) { std::printf("  %-64s libref refused\n", c.name); ++fails; continue; }
+        if (launch(c, d, hb, ref_k->launch) != RAD_OK) { std::printf("  %-64s libref refused\n", c.name); ++fails; continue; }
 
         /* The card's row for this geometry. */
         const std::string row = "attn_rel_h128_gqa" + std::to_string(c.gqa) + (c.i8 ? "_i8kv" : "_bf16kv");
-        int (*dev_fn)(const RadArgs*, RadStream) = find_row(hr4d, row.c_str());
-        if (!dev_fn) { std::printf("  %-64s no row %s in libr4d\n", c.name, row.c_str()); ++fails; continue; }
+        const RadKernelInfo* dev_k = r4d.row(row.c_str());
+        if (!dev_k || !dev_k->launch) { std::printf("  %-64s no row %s in libr4d\n", c.name, row.c_str()); ++fails; continue; }
         Device<uint16_t> dq(d.q), dr(d.r), drp(d.rp), dout(d.out);
         Device<uint8_t> dkvi(d.kvi);
         Device<uint16_t> dkvb(d.kvb);
@@ -309,12 +314,12 @@ int main(int argc, char** argv) {
         void* scratch = nullptr;
         int64_t scratch_bytes = 0;
         if (c.scratch) {
-            auto scratch_fn = reinterpret_cast<int64_t (*)(const RadArgs*)>(dlsym(hr4d, (pfx + "_rad_attn_rel_scratch").c_str()));
+            auto scratch_fn = r4d.sym<int64_t (*)(const RadArgs*)>((pfx + "_rad_attn_rel_scratch").c_str());
             if (!scratch_fn) { std::printf("  %-64s no scratch hook\n", c.name); ++fails; continue; }
             scratch_bytes = scratch_fn(nullptr);
             hipcheck(hipMalloc(&scratch, (size_t)scratch_bytes), "scratch");
         }
-        if (launch(c, d, db, dev_fn, scratch, scratch_bytes) != RAD_OK) {
+        if (launch(c, d, db, dev_k->launch, scratch, scratch_bytes) != RAD_OK) {
             std::printf("  %-64s card row refused\n", c.name); ++fails;
             if (scratch) (void)hipFree(scratch);
             continue;
@@ -327,7 +332,7 @@ int main(int argc, char** argv) {
          * rel_verify_splits): where its count differs the case names it. */
         const int want = (pfx == "halo" && c.want_splits_halo != -2) ? c.want_splits_halo : c.want_splits;
         if (want >= 0 && !(no_packed && packed_case)) {
-            auto last = reinterpret_cast<int (*)()>(dlsym(hr4d, (pfx + "_attn_rel_last_splits").c_str()));
+            auto last = r4d.sym<int (*)()>((pfx + "_attn_rel_last_splits").c_str());
             splits = last ? last() : -1;
             splits_ok = splits == want;
         }

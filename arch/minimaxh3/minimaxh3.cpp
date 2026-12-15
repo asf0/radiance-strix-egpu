@@ -95,6 +95,8 @@
  * tiles; the audio decoder runs whole on every rank.
  */
 #include <arch/rad_arch.h>
+#include <arch/rad_block_audio_codec.h>
+#include <arch/rad_block_text_enc.h>
 #include <arch/rad_block_vit.h>
 #include <arch/rad_linear.h>
 
@@ -276,16 +278,6 @@ static int64_t decode_rows(const RadVideoGeom* g) {
 }
 
 /* ================================================================== the model's parts */
-struct TeLayer {
-    rad_weight w_n1 = 0, w_n2 = 0, w_qn = 0, w_kn = 0;
-    LinearQ  qkv{}, o{}, gate_up{}, down{};
-    QuantAct   q_h{}, q_attn{}, q_h2{};
-    GateQuant gq{};
-    rad_op     op_n1 = 0, op_qkr = 0, op_attn = 0, op_ar1 = 0, op_add1 = 0;
-    rad_op     op_n2 = 0, op_ar2 = 0, op_add2 = 0;
-    rad_op     op_qkr_m = 0;  /* `op_qkr` at interleaved M-RoPE, for a prompt with pictures */
-};
-
 /* A token refiner block: a plain pre-norm transformer block, no rotary, no modulation. */
 struct RefBlock {
     rad_weight w_n1 = 0, w_n2 = 0, w_qn = 0, w_kn = 0;
@@ -324,30 +316,7 @@ struct VitBlock {
 };
 
 /* An audio decoder convolution (weight-normalised in the checkpoint, folded at convert). */
-struct AConv {
-    rad_weight w = 0, b = 0;
-    rad_op     op = 0;
-};
-/* An anti-aliased SnakeBeta. */
-struct AAct {
-    rad_weight alpha = 0, beta = 0, up = 0, down = 0;
-    rad_op     op = 0;
-};
-/* One dilation of an AMP block: act, dilated conv, act, conv with the residual. */
-struct AmpUnit {
-    AAct  a1{}, a2{};
-    AConv c1{}, c2{};
-};
-struct AmpBlock {
-    AmpUnit u[3];
-};
-struct AStage {
-    AConv    up{};
-    rad_op   op_cu = 0;
-    AmpBlock amp[3];
-    rad_op   op_sum = 0, op_avg = 0;
-    int64_t  ch = 0, rate = 0, k = 0;
-};
+using AConv = audio_codec::BigVganConv;
 
 /* A latent upscaler block: a residual block (GroupNorm, SiLU, conv; GroupNorm modulated by the
  * factor's embedding, SiLU, conv; the residual added) or a temporal block (GroupNorm, SiLU, a
@@ -376,10 +345,8 @@ enum : int {
     kGrpTower   = 3300,
     kGrpVenc    = 3400,
     kGrpAenc    = 3500,
-    /* The encoders' weights only a host kernel reads (conv_in, the k=1 convs, the snake alphas):
-     * placement keeps a group with a host-only reader in host memory whole, so they are a group
-     * of their own. */
-    kGrpVencH   = 3450,
+    /* A host-only reader keeps its entire group in host memory. Keep the audio encoder's
+     * host-only weights apart from the weights read by GPU kernels. */
     kGrpAencH   = 3550,
 };
 
@@ -412,11 +379,8 @@ struct Model {
     int64_t enc_tiles = 0;      /* reference images have their own bounds */
 
     /* ---- the text encoder */
-    rad_weight w_tok = 0;
-    rad_op  op_embed = 0;
-    rad_buf b_tx = 0, b_tkv = 0, b_th2 = 0, b_tgu = 0;
-    ActQ  a_th{}, a_tattn{}, a_tffn{};
-    std::vector<TeLayer> te;
+    QwenTeBufs te_buf{};
+    std::vector<QwenTeLayer> te;
 
     /* ---- the text encoder's Qwen3-VL vision tower, for the pictures a prompt shows, when the
      * container carries it (every config names one). Its rows replace the pictures' placeholder
@@ -488,14 +452,12 @@ struct Model {
     rad_op  op_rmv = 0, op_rma = 0;   /* res_multistep, video and soundtrack */
 
     /* ---- the audio decoder */
-    std::string a_mean, a_std;
-    rad_op  op_adenorm = 0, op_acu0 = 0, op_vmix = 0;
-    AConv   a_in{}, a_pre{}, a_post{};
-    AAct    a_actpost{};
-    AStage  ast[7];
-    int64_t a_rows[8] = {};
-    rad_buf b_aden = 0, b_ain0 = 0, b_acu[8] = {}, b_ah[8] = {}, b_aavg[8] = {}, b_aamp[3][8] = {};
-    rad_buf b_at1[8] = {}, b_at2[8] = {}, b_aout0 = 0, b_audio = 0;
+    std::string          a_mean, a_std;
+    rad_op               op_adenorm = 0, op_vmix = 0;
+    rad_op               op_acu[8] = {};
+    AConv                a_in{};
+    audio_codec::BigVgan abv{};
+    rad_buf              b_aden = 0, b_ain0 = 0, b_audio = 0;
 
     /* ---- the video decoder */
     std::string v_mean, v_std;
@@ -686,13 +648,7 @@ static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     Geom& g = m.gt;
     Names& nm = m.nm;
     const int64_t T = g.max_tok;
-    const int64_t q_dim = g.q_dim(), kv_dim = g.kv_dim();
-    const int acc = RAD_ACCESS_PER_REQUEST;
 
-    RAD_ARCH_TRY(map_copy(b, nm.f("te.token_embd.weight"),
-                          nm.ckpt("model.language_model.embed_tokens.weight")));
-    m.w_tok = decl_w(b, nm.f("te.token_embd.weight"), RAD_BF16, { g.n_vocab_all, g.n_embd },
-                     RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
     /* The linears' format, from layer 0's projection, before the activations' codes are declared:
      * rotated int8 ones read int8 pairs. */
     m.te.resize((size_t)g.n_layer);
@@ -709,132 +665,37 @@ static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m) {
             m.te_g8 = linear_w8h_group(e);
         }
     }
-    m.b_tx   = decl_b(b, nm.f("te.x"), RAD_BF16, { T, g.n_embd });
-    m.a_th.x = decl_b(b, nm.f("te.h"), RAD_BF16, { T, g.n_embd });
-    RAD_ARCH_TRY(m.a_th.declare_pair(b, nm, g, "te.h", g.n_embd, 0, m.te_i8, m.te_g8,
-                                     "had_quant_act_i8g"));
-    m.b_tkv  = decl_b(b, nm.f("te.qkv"), RAD_BF16, { T, q_dim + 2 * kv_dim });
-    m.a_tattn.x = decl_b(b, nm.f("te.attn"), RAD_BF16, { T, q_dim });
-    RAD_ARCH_TRY(m.a_tattn.declare_pair(b, nm, g, "te.attn", q_dim, 0, m.te_i8, m.te_g8,
-                                        "had_quant_act_i8g"));
-    m.b_th2  = decl_b(b, nm.f("te.h2"), RAD_BF16, { T, g.n_embd });
-    m.b_tgu  = decl_b(b, nm.f("te.gate_up"), RAD_BF16, { T, 2 * g.n_ff });
-    m.a_tffn.x = decl_b(b, nm.f("te.ffn"), RAD_BF16, { T, g.n_ff });
-    RAD_ARCH_TRY(m.a_tffn.declare_pair(b, nm, g, "te.ffn", g.n_ff, 0, m.te_i8, m.te_g8,
-                                       "gated_had_quant_i8g"));
 
-    m.op_embed = rw(b, RAD_OP(b, "embed_lookup",
-                              RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_embd", g.n_embd),
-                                         RAD_INT("n_vocab", g.n_vocab_all), RAD_STR("dtype", "bf16"),
-                                         RAD_INT("vocab_offset", 0)),
-                              RAD_WEIGHTS(m.w_tok)),
-                    {}, { m.b_tx });
+    char sections[48] = {};
+    if (m.media) qwen_te_mrope_sections(meta, sections);
+
+    QwenTeCfg cfg{};
+    cfg.ckpt_pre       = "model.language_model";
+    cfg.mrope_sections = m.media ? sections : nullptr;
+    cfg.max_tok        = T;
+    cfg.dual_rope      = true;
+    cfg.i8             = m.te_i8;
+    cfg.g8             = m.te_g8;
+    cfg.access         = RAD_ACCESS_PER_REQUEST;
+
+    RAD_ARCH_TRY(m.te_buf.declare(b, nm, g, cfg));
     if (m.media) {
         m.op_mm = rw(b, RAD_OP(b, "scatter_rows",
                                RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", g.n_embd),
                                           RAD_STR("dtype", "bf16")),
                                RAD_NOWEIGHTS),
-                     { m.tv.b_out, m.b_tx }, { m.b_tx });
+                     { m.tv.b_out, m.te_buf.b_tx }, { m.te_buf.b_tx });
         for (int t = 0; t < m.tv.n_ds; ++t)
             m.op_ds[t] = rw(b, RAD_OP(b, "scatter_add_rows",
                                       RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", g.n_embd),
                                                  RAD_STR("dtype", "bf16")),
                                       RAD_NOWEIGHTS),
-                            { m.tv.b_ds[t], m.b_tx }, { m.b_tx });
+                            { m.tv.b_ds[t], m.te_buf.b_tx }, { m.te_buf.b_tx });
     }
 
-    /* With the tower every layer also has its rotary at interleaved M-RoPE, Qwen3-VL's sections,
-     * for a prompt with pictures; text alone is the same rotation at NeoX. */
-    const std::vector<double> sec = meta_list(meta, "text_config.rope_scaling.mrope_section");
-    char sections[48];
-    if (sec.size() == 3)
-        std::snprintf(sections, sizeof sections, "%d %d %d", (int)sec[0], (int)sec[1], (int)sec[2]);
-    else
-        std::snprintf(sections, sizeof sections, "24 20 20");
-
-    m.te.resize((size_t)g.n_layer);
-    for (int64_t l = 0; l < g.n_layer; ++l) {
-        TeLayer& L = m.te[(size_t)l];
-        const int li = (int)l;
-        const char* pre = "model.language_model.layers";
-        L.w_n1 = wcopy(b, nm.f("te.blk.%d.attn_norm.weight", li),
-                       nm.ckpt("%s.%d.input_layernorm.weight", pre, li), RAD_F32, { g.n_embd }, acc, li);
-        L.w_n2 = wcopy(b, nm.f("te.blk.%d.ffn_norm.weight", li),
-                       nm.ckpt("%s.%d.post_attention_layernorm.weight", pre, li), RAD_F32,
-                       { g.n_embd }, acc, li);
-        L.w_qn = wcopy(b, nm.f("te.blk.%d.q_norm.weight", li),
-                       nm.ckpt("%s.%d.self_attn.q_norm.weight", pre, li), RAD_BF16, { g.head_dim },
-                       acc, li);
-        L.w_kn = wcopy(b, nm.f("te.blk.%d.k_norm.weight", li),
-                       nm.ckpt("%s.%d.self_attn.k_norm.weight", pre, li), RAD_BF16, { g.head_dim },
-                       acc, li);
-        if (!L.w_n1 || !L.w_n2 || !L.w_qn || !L.w_kn) return RAD_E_INVAL;
-        L.op_n1 = rmsnorm_op(b, T, g.n_embd, g.eps, L.w_n1, m.b_tx, m.a_th.x);
-        RAD_ARCH_TRY(L.q_h.declare(b, g, m.a_th, g.n_embd));
-        L.qkv.access = acc;
-        RAD_ARCH_TRY(L.qkv.declare(b, nm, g, nm.f("te.blk.%d.attn_qkv", li), q_dim + 2 * kv_dim,
-                                   g.n_embd, RAD_SHARD_ROW, grp_layer(li),
-                                   { nm.ckpt("%s.%d.self_attn.q_proj.weight", pre, li),
-                                     nm.ckpt("%s.%d.self_attn.k_proj.weight", pre, li),
-                                     nm.ckpt("%s.%d.self_attn.v_proj.weight", pre, li) },
-                                   m.a_th, m.b_tkv, 0, { q_dim, kv_dim, kv_dim }));
-        L.op_qkr = rw(b, RAD_OP(b, "qk_norm_rope",
-                                RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", g.head_dim),
-                                           RAD_INT("n_head", g.n_head),
-                                           RAD_INT("n_head_kv", g.n_head_kv),
-                                           RAD_F64("theta", g.theta), RAD_F64("eps", g.eps),
-                                           RAD_STR("mode", "neox"),
-                                           RAD_INT("rotary_dim", g.head_dim)),
-                                RAD_WEIGHTS(L.w_qn, L.w_kn)),
-                      { m.b_tkv }, { m.b_tkv });
-        if (m.media)
-            L.op_qkr_m = rw(b, RAD_OP(b, "qk_norm_rope",
-                                      RAD_PARAMS(RAD_RANGE("M", 1, T),
-                                                 RAD_INT("head_dim", g.head_dim),
-                                                 RAD_INT("n_head", g.n_head),
-                                                 RAD_INT("n_head_kv", g.n_head_kv),
-                                                 RAD_F64("theta", g.theta), RAD_F64("eps", g.eps),
-                                                 RAD_STR("mode", "imrope"),
-                                                 RAD_INT("rotary_dim", g.head_dim),
-                                                 RAD_STR("sections", nm.f("%s", sections))),
-                                      RAD_WEIGHTS(L.w_qn, L.w_kn)),
-                            { m.b_tkv }, { m.b_tkv });
-        L.op_attn = rw(b, RAD_OP(b, "attn_dense",
-                                 RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", g.head_dim),
-                                            RAD_INT("gqa", g.gqa()), RAD_INT("causal", 1),
-                                            RAD_STR("dtype", "bf16"),
-                                            RAD_F64("scale", 1.0 / std::sqrt((double)g.head_dim)),
-                                            RAD_INT("max_seqlen", T)),
-                                 RAD_NOWEIGHTS),
-                       { m.b_tkv }, { m.a_tattn.x });
-        RAD_ARCH_TRY(L.q_attn.declare(b, g, m.a_tattn, q_dim));
-        L.o.access = acc;
-        RAD_ARCH_TRY(L.o.declare(b, nm, g, nm.f("te.blk.%d.attn_output", li), g.n_embd, q_dim,
-                                 RAD_SHARD_COL, grp_layer(li),
-                                 { nm.ckpt("%s.%d.self_attn.o_proj.weight", pre, li) },
-                                 m.a_tattn, m.b_th2));
-        L.op_ar1 = all_reduce(b, g, m.b_th2, T, g.n_embd);
-        L.op_add1 = add_op(b, T, g.n_embd, "bf16", m.b_tx, m.b_th2, m.b_tx);
-        L.op_n2 = rmsnorm_op(b, T, g.n_embd, g.eps, L.w_n2, m.b_tx, m.a_th.x);
-        RAD_ARCH_TRY(L.q_h2.declare(b, g, m.a_th, g.n_embd));
-        L.gate_up.access = acc;
-        RAD_ARCH_TRY(L.gate_up.declare(b, nm, g, nm.f("te.blk.%d.ffn_gate_up", li), 2 * g.n_ff,
-                                       g.n_embd, RAD_SHARD_ROW, grp_layer(li),
-                                       { nm.ckpt("%s.%d.mlp.gate_proj.weight", pre, li),
-                                         nm.ckpt("%s.%d.mlp.up_proj.weight", pre, li) },
-                                       m.a_th, m.b_tgu, 0, { g.n_ff, g.n_ff }));
-        RAD_ARCH_TRY(L.gq.declare(b, g, m.b_tgu, m.a_tffn, g.n_ff, "silu", 0, true));
-        L.down.access = acc;
-        RAD_ARCH_TRY(L.down.declare(b, nm, g, nm.f("te.blk.%d.ffn_down", li), g.n_embd, g.n_ff,
-                                    RAD_SHARD_COL, grp_layer(li),
-                                    { nm.ckpt("%s.%d.mlp.down_proj.weight", pre, li) },
-                                    m.a_tffn, m.b_th2));
-        L.op_ar2 = all_reduce(b, g, m.b_th2, T, g.n_embd);
-        L.op_add2 = add_op(b, T, g.n_embd, "bf16", m.b_tx, m.b_th2, m.b_tx);
-        if (!L.op_n1 || !L.op_qkr || !L.op_attn || !L.op_add1 || !L.op_n2 || !L.op_add2)
-            return RAD_E_INVAL;
-    }
-    return m.op_embed ? RAD_OK : RAD_E_INVAL;
+    for (int64_t l = 0; l < g.n_layer; ++l)
+        RAD_ARCH_TRY(m.te[(size_t)l].declare(b, nm, g, m.te_buf, cfg, (int)l));
+    return RAD_OK;
 }
 
 /* ================================================================== adapter key names */
@@ -894,7 +755,7 @@ static int declare_refiner(RadBuilder* b, const RadModelMeta* meta, Model& m) {
 
     m.b_rh = decl_b(b, nm.f("ref.h"), RAD_BF16, { T, D });
     m.op_ce = dense_bias(b, nm, "ref.ctx", "transformer.context_embedder", RAD_BF16, "bf16", D,
-                         tdim, T, m.b_tx, m.b_rh, &m.w_ce, &m.b_ce, acc, gx);
+                         tdim, T, m.te_buf.b_tx, m.b_rh, &m.w_ce, &m.b_ce, acc, gx);
     /* The refiner's linears' format, from block 0's projection (declare_te's note). */
     {
         const char* pre = nm.ckpt("transformer.token_refiner.refiner_blocks.0");
@@ -1023,6 +884,33 @@ static int declare_tables(RadBuilder* b, const RadModelMeta* meta, Model& m) {
      * each again at max(t, pin) for the keyframes and references (`clamp_min`), which a request
      * without them does not read. */
     const int64_t TT = 4 * S;
+    auto tstep_op = [&](double clamp_min) {
+        if (G > 0) {
+            rad_op op = clamp_min > 0.0
+                ? RAD_OP(b, "timestep_embed",
+                         RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("n", td), RAD_F64("scale", 1.0),
+                                    RAD_F64("max_period", 10000.0), RAD_INT("curve", G),
+                                    RAD_F64("clamp_min", clamp_min), RAD_STR("dtype", "bf16")),
+                         RAD_WEIGHTS(m.w_ttable))
+                : RAD_OP(b, "timestep_embed",
+                         RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("n", td), RAD_F64("scale", 1.0),
+                                    RAD_F64("max_period", 10000.0), RAD_INT("curve", G),
+                                    RAD_STR("dtype", "bf16")),
+                         RAD_WEIGHTS(m.w_ttable));
+            return rw(b, op, {}, { m.b_temb });
+        }
+        rad_op op = clamp_min > 0.0
+            ? RAD_OP(b, "timestep_embed",
+                     RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("n", fd), RAD_F64("scale", 1.0),
+                                RAD_F64("max_period", 10000.0), RAD_F64("clamp_min", clamp_min),
+                                RAD_STR("dtype", "f32")),
+                     RAD_NOWEIGHTS)
+            : RAD_OP(b, "timestep_embed",
+                     RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("n", fd), RAD_F64("scale", 1.0),
+                                RAD_F64("max_period", 10000.0), RAD_STR("dtype", "f32")),
+                     RAD_NOWEIGHTS);
+        return rw(b, op, {}, { m.b_tproj });
+    };
     if (G > 0) {
         /* A curve-form checkpoint reads each embedding off its table, between the two rows
          * around the timestep, in bf16: that is the projections' input itself, with no MLP, SiLU
@@ -1033,56 +921,18 @@ static int declare_tables(RadBuilder* b, const RadModelMeta* meta, Model& m) {
         m.a_temb.x = m.b_temb;
         if (!m.w_ttable || !m.b_temb) return RAD_E_INVAL;
         /* `scale` and `max_period` are required and unused with a curve. */
-        m.op_temb = rw(b, RAD_OP(b, "timestep_embed",
-                                 RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("n", td),
-                                            RAD_F64("scale", 1.0), RAD_F64("max_period", 10000.0),
-                                            RAD_INT("curve", G), RAD_STR("dtype", "bf16")),
-                                 RAD_WEIGHTS(m.w_ttable)),
-                       {}, { m.b_temb });
-        m.op_temb_pv = rw(b, RAD_OP(b, "timestep_embed",
-                                    RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("n", td),
-                                               RAD_F64("scale", 1.0),
-                                               RAD_F64("max_period", 10000.0),
-                                               RAD_INT("curve", G),
-                                               RAD_F64("clamp_min", kR2VVisualPin),
-                                               RAD_STR("dtype", "bf16")),
-                                    RAD_WEIGHTS(m.w_ttable)),
-                          {}, { m.b_temb });
-        m.op_temb_pa = rw(b, RAD_OP(b, "timestep_embed",
-                                    RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("n", td),
-                                               RAD_F64("scale", 1.0),
-                                               RAD_F64("max_period", 10000.0),
-                                               RAD_INT("curve", G),
-                                               RAD_F64("clamp_min", kR2VAudioPin),
-                                               RAD_STR("dtype", "bf16")),
-                                    RAD_WEIGHTS(m.w_ttable)),
-                          {}, { m.b_temb });
+        m.op_temb = tstep_op(0.0);
+        m.op_temb_pv = tstep_op(kR2VVisualPin);
+        m.op_temb_pa = tstep_op(kR2VAudioPin);
         if (!m.op_temb || !m.op_temb_pv || !m.op_temb_pa) return RAD_E_INVAL;
     } else {
         m.b_tproj = decl_b(b, nm.f("tmb.proj"), RAD_F32, { TT, fd });
         m.b_te1 = decl_b(b, nm.f("tmb.h1"), RAD_F32, { TT, hd1 });
         m.b_te1s = decl_b(b, nm.f("tmb.h1s"), RAD_F32, { TT, hd1 });
         m.b_temb = decl_b(b, nm.f("tmb.emb"), RAD_F32, { TT, td });
-        m.op_temb = rw(b, RAD_OP(b, "timestep_embed",
-                                 RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("n", fd),
-                                            RAD_F64("scale", 1.0), RAD_F64("max_period", 10000.0),
-                                            RAD_STR("dtype", "f32")),
-                                 RAD_NOWEIGHTS),
-                       {}, { m.b_tproj });
-        m.op_temb_pv = rw(b, RAD_OP(b, "timestep_embed",
-                                    RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("n", fd),
-                                               RAD_F64("scale", 1.0), RAD_F64("max_period", 10000.0),
-                                               RAD_F64("clamp_min", kR2VVisualPin),
-                                               RAD_STR("dtype", "f32")),
-                                    RAD_NOWEIGHTS),
-                          {}, { m.b_tproj });
-        m.op_temb_pa = rw(b, RAD_OP(b, "timestep_embed",
-                                    RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("n", fd),
-                                               RAD_F64("scale", 1.0), RAD_F64("max_period", 10000.0),
-                                               RAD_F64("clamp_min", kR2VAudioPin),
-                                               RAD_STR("dtype", "f32")),
-                                    RAD_NOWEIGHTS),
-                          {}, { m.b_tproj });
+        m.op_temb = tstep_op(0.0);
+        m.op_temb_pv = tstep_op(kR2VVisualPin);
+        m.op_temb_pa = tstep_op(kR2VAudioPin);
         m.op_t1 = dense_bias(b, nm, "tmb.l1", "transformer.time_embedder.linear_1", RAD_F32, "f32",
                              hd1, fd, TT, m.b_tproj, m.b_te1, &m.w_t1, &m.b_t1, acc, gx);
         m.op_ts = unary(b, "silu", TT, hd1, "f32", m.b_te1, m.b_te1s);
@@ -1122,11 +972,8 @@ static int declare_tables(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                 B.ada_w[md] = decl_w(b, wn, RAD_BF16, { m.Ws, td }, acc, RAD_SHARD_ROW,
                                      grp_layer(grp));
                 if (!B.ada_w[md]) return RAD_E_INVAL;
-                B.op_ada[md] = rw(b, RAD_OP(b, "gemm_nt_bias",
-                                            RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("N", m.Ws),
-                                                       RAD_INT("K", td), RAD_STR("dtype", "bf16")),
-                                            RAD_WEIGHTS(B.ada_w[md], B.ada_b[md])),
-                                  { m.a_temb.x }, { m.b_ada });
+                B.op_ada[md] = gemm_bias_op(b, S, m.Ws, td, B.ada_w[md], B.ada_b[md],
+                                            m.a_temb.x, m.b_ada);
             } else {
                 /* The embedding's codes, from the first projection's encoding: E4M3, or for
                  * rotated int8 projections the int8 pair at their scale group. */
@@ -1238,6 +1085,15 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     RAD_ARCH_TRY(m.dit[0].down.probe(b, nm, g, nm.f("dit.blk.0.ffn_down"),
                                      { nm.ckpt("transformer.transformer_blocks.0.ff.net.2.weight") }));
     m.dit_i8 = m.dit[0].down.probed_i8;
+    // Rotated W4A8 consumes the same 128-column int8 activation groups as W8A8,
+    // after applying the weight's Hadamard basis to its inputs.
+    RadEncoding dit_encoding{};
+    const bool dit_rotated = weight_enc(b, nm.f("dit.blk.0.ffn_down.weight"), &dit_encoding) &&
+                             linear_is_wnh(dit_encoding);
+    if (dit_rotated && !rad_op_declared(b, "rms_mod_had_quant_i8g")) {
+        fprintf(stderr, "radiance: minimaxh3: rotated W4A8 requires rms_mod_had_quant_i8g\n");
+        return RAD_E_UNSUPPORTED;
+    }
     m.op_text = rw(b, RAD_OP(b, "lane_gather",
                              RAD_PARAMS(RAD_RANGE("M", 1, (int64_t)kMaxText), RAD_INT("n", D),
                                         RAD_INT("stride", (int64_t)kMaxText),
@@ -1257,6 +1113,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     RAD_ARCH_TRY(m.a_hm.declare_qs(b, nm, g, "dit.hm", D, 0, m.dit_i8, !m.dit_i8));
     /* rms_mod_quant_i8 writes a_hm's int8 codes, as rms_mod_quant_fp8 writes its E4M3 ones. */
     m.a_hm.q8_fed = m.dit_i8;
+    m.a_hm.q8_rot = dit_rotated;
     /* With video sparse attention a fourth projection beside q, k and v gates the pooled-tile
      * attention into each row's output. */
     const int64_t nparts = m.vsa_gated ? 4 : 3;
@@ -1276,6 +1133,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     RAD_ARCH_TRY(m.a_attn.declare_qs(b, nm, g, "dit.attn", qd, 0, m.dit_i8, !m.dit_i8));
     /* q_attn writes the int8 codes the output projection reads. */
     m.a_attn.q8_fed = m.dit_i8;
+    m.a_attn.q8_rot = dit_rotated;
     m.b_ao = decl_b(b, nm.f("dit.ao"), RAD_BF16, { T, D });
     /* More than one rank: the all-reduces of b_ao's halves run on the second lane (step_dit). */
     if (g.world > 1) RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_ao));
@@ -1288,7 +1146,9 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     /* A block's modulated norm: the previous block's delta added to `b_h`, the norm, and `a_hm`'s
      * codes, int8 or E4M3, in one op. */
     auto mod_q = [&](rad_weight w, bool gated) {
-        rad_op op = RAD_OP(b, m.dit_i8 ? "rms_mod_quant_i8" : "rms_mod_quant_fp8",
+        const char* norm = dit_rotated ? "rms_mod_had_quant_i8g"
+                         : m.dit_i8 ? "rms_mod_quant_i8" : "rms_mod_quant_fp8";
+        rad_op op = RAD_OP(b, norm,
                            RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", D), RAD_F64("eps", eps),
                                       RAD_INT("group", RAD_SCALE_GROUP),
                                       RAD_INT("gated", gated ? 1 : 0), RAD_STR("dtype", "bf16")),
@@ -1490,53 +1350,6 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
 }
 
 /* ================================================================== the audio decoder */
-/* A weight-normalised convolution's folded weight and its bias (none for conv_post). */
-static int aconv(RadBuilder* b, Names& nm, AConv& c, const char* dn, const char* src, int64_t cin,
-                 int64_t cout, int64_t k, int64_t dil, bool wnorm, bool bias, int64_t rows, rad_buf x,
-                 rad_buf cu, rad_buf res, rad_buf y, const char* act) {
-    const char* wn = nm.f("%s.weight", dn);
-    if (wnorm) RAD_ARCH_TRY(map_wnorm(b, wn, nm.ckpt("%s.weight_g", src), nm.ckpt("%s.weight_v", src)));
-    else RAD_ARCH_TRY(map_copy(b, wn, nm.ckpt("%s.weight", src)));
-    c.w = decl_w(b, wn, RAD_F32, { cout, cin, k }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
-                 grp_layer(kGrpAudio));
-    if (bias)
-        c.b = wcopy(b, nm.f("%s.bias", dn), nm.ckpt("%s.bias", src), RAD_F32, { cout },
-                    RAD_ACCESS_PER_TOKEN, kGrpAudio);
-    if (!c.w || (bias && !c.b)) return RAD_E_INVAL;
-    rad_op op = bias ? RAD_OP(b, "conv1d",
-                              RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("cin", cin),
-                                         RAD_INT("cout", cout), RAD_INT("k", k), RAD_INT("dil", dil),
-                                         RAD_STR("act", act), RAD_STR("dtype", "f32")),
-                              RAD_WEIGHTS(c.w, c.b))
-                     : RAD_OP(b, "conv1d",
-                              RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("cin", cin),
-                                         RAD_INT("cout", cout), RAD_INT("k", k), RAD_INT("dil", dil),
-                                         RAD_STR("act", act), RAD_STR("dtype", "f32")),
-                              RAD_WEIGHTS(c.w));
-    c.op = res ? rw(b, op, { x, cu, res }, { y }) : rw(b, op, { x, cu }, { y });
-    return c.op ? RAD_OK : RAD_E_INVAL;
-}
-
-/* An anti-aliased SnakeBeta: its log-space alpha and beta, and the two Kaiser filters. */
-static int aact(RadBuilder* b, Names& nm, AAct& a, const char* dn, const char* src, int64_t ch,
-                int64_t rows, rad_buf x, rad_buf cu, rad_buf y) {
-    a.alpha = wcopy(b, nm.f("%s.alpha", dn), nm.ckpt("%s.act.alpha", src), RAD_F32, { ch },
-                    RAD_ACCESS_PER_TOKEN, kGrpAudio);
-    a.beta = wcopy(b, nm.f("%s.beta", dn), nm.ckpt("%s.act.beta", src), RAD_F32, { ch },
-                   RAD_ACCESS_PER_TOKEN, kGrpAudio);
-    a.up = wcopy(b, nm.f("%s.up", dn), nm.ckpt("%s.upsample.filter", src), RAD_F32, { 1, 1, 12 },
-                 RAD_ACCESS_PER_TOKEN, kGrpAudio);
-    a.down = wcopy(b, nm.f("%s.down", dn), nm.ckpt("%s.downsample.lowpass.filter", src), RAD_F32,
-                   { 1, 1, 12 }, RAD_ACCESS_PER_TOKEN, kGrpAudio);
-    if (!a.alpha || !a.beta || !a.up || !a.down) return RAD_E_INVAL;
-    a.op = rw(b, RAD_OP(b, "snake_aa",
-                        RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", ch), RAD_INT("ratio", 2),
-                                   RAD_INT("k", 12), RAD_INT("log", 1), RAD_STR("dtype", "f32")),
-                        RAD_WEIGHTS(a.alpha, a.beta, a.up, a.down)),
-              { x, cu }, { y });
-    return a.op ? RAD_OK : RAD_E_INVAL;
-}
-
 static rad_op cu_op(RadBuilder* b, int64_t mult, rad_buf y) {
     return rw(b, RAD_OP(b, "cu_repeat",
                         RAD_PARAMS(RAD_RANGE("M", 1, 3), RAD_INT("mult", mult)),
@@ -1544,31 +1357,29 @@ static rad_op cu_op(RadBuilder* b, int64_t mult, rad_buf y) {
               {}, { y });
 }
 
-/* dec_in_proj and BigVGAN over the soundtrack's two channels, each a sequence (`cu`); every stage
- * an upsampling transposed convolution and the mean of three AMP blocks (kernel 3, 7 and 11), each
- * three dilations of act, dilated conv, act, conv and the residual. */
+/* dec_in_proj and BigVGAN over the soundtrack's two channels, each a sequence (`cu`). */
 static int declare_audio(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     Names& nm = m.nm;
-    const std::vector<double> rates = meta_list(meta, "audio_vae.decoder_rates");
-    const std::vector<double> ks = meta_list(meta, "audio_vae.decoder_kernel_sizes");
-    const std::vector<double> rk = meta_list(meta, "audio_vae.resblock_kernel_sizes");
+    const std::vector<double> rates_d = meta_list(meta, "audio_vae.decoder_rates");
+    const std::vector<double> ks_d    = meta_list(meta, "audio_vae.decoder_kernel_sizes");
+    const std::vector<double> rk_d    = meta_list(meta, "audio_vae.resblock_kernel_sizes");
     const int64_t dd = rad_meta_geti(meta, "audio_vae.decoder_dim", 1024);
     const int64_t ld = rad_meta_geti(meta, "audio_vae.latent_dim", 2048);
     const std::vector<double> mean = meta_list(meta, "audio_vae.latents_mean");
-    const std::vector<double> sd = meta_list(meta, "audio_vae.latents_std");
+    const std::vector<double> sd   = meta_list(meta, "audio_vae.latents_std");
+    std::vector<int64_t> rates, ks, rk;
     int64_t hop = 1;
-    for (double r : rates) hop *= (int64_t)r;
+    for (double r : rates_d) { rates.push_back((int64_t)r); hop *= (int64_t)r; }
+    for (double k : ks_d)    ks.push_back((int64_t)k);
+    for (double k : rk_d)    rk.push_back((int64_t)k);
     if (rates.size() != 7 || ks.size() != 7 || rk.size() != 3 || hop != kRate / kAudioRate ||
         (int64_t)mean.size() != kAudioC || (int64_t)sd.size() != kAudioC) {
         fprintf(stderr, "radiance: minimaxh3: the audio VAE is not the released BigVGAN (7 stages "
                         "to 800 samples a latent, three AMP kernels)\n");
         return RAD_E_UNSUPPORTED;
     }
-    static const int64_t kDil[3] = { 1, 3, 5 };
     m.a_mean = join_list(mean);
-    m.a_std = join_list(sd);
-    m.a_rows[0] = m.maxA;
-    for (int s = 0; s < 7; ++s) m.a_rows[s + 1] = m.a_rows[s] * (int64_t)rates[(size_t)s];
+    m.a_std  = join_list(sd);
 
     m.b_aden = decl_b(b, nm.f("aud.den"), RAD_F32, { m.maxA, kAudioC });
     m.op_adenorm = rw(b, RAD_OP(b, "chan_affine",
@@ -1578,88 +1389,43 @@ static int declare_audio(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                            RAD_INT("round", 0), RAD_STR("dtype", "f32")),
                                 RAD_NOWEIGHTS),
                       { m.b_astate }, { m.b_aden });
-    for (int s = 0; s < 8; ++s) m.b_acu[s] = decl_b(b, nm.f("aud.cu%d", s), RAD_I32, { 3 });
-    m.op_acu0 = cu_op(b, 1, m.b_acu[0]);
-    m.b_ain0 = decl_b(b, nm.f("aud.in"), RAD_F32, { m.maxA, ld });
-    RAD_ARCH_TRY(aconv(b, nm, m.a_in, "aud.in_proj", "audio_vae.dec_in_proj", kAudioC, ld, 1, 1,
-                       false, true, m.maxA, m.b_aden, m.b_acu[0], 0, m.b_ain0, "none"));
-    m.b_aavg[0] = decl_b(b, nm.f("aud.h0"), RAD_F32, { m.maxA, dd });
-    RAD_ARCH_TRY(aconv(b, nm, m.a_pre, "aud.conv_pre", "audio_vae.decoder.conv_pre", ld, dd, 7, 1,
-                       true, true, m.maxA, m.b_ain0, m.b_acu[0], 0, m.b_aavg[0], "none"));
+    std::vector<rad_buf> acu(8);
     int64_t mult = 1;
-    for (int s = 0; s < 7; ++s) {
-        AStage& St = m.ast[s];
-        const int64_t ci = dd >> s, co = dd >> (s + 1), R = m.a_rows[s + 1];
-        St.ch = co;
-        St.rate = (int64_t)rates[(size_t)s];
-        St.k = (int64_t)ks[(size_t)s];
-        mult *= St.rate;
-        St.op_cu = cu_op(b, mult, m.b_acu[s + 1]);
-        m.b_ah[s + 1] = decl_b(b, nm.f("aud.s%d.in", s), RAD_F32, { R, co });
-        const char* wn = nm.f("aud.s%d.up.weight", s);
-        const char* src = nm.ckpt("audio_vae.decoder.ups.%d.0", s);
-        RAD_ARCH_TRY(map_wnorm(b, wn, nm.ckpt("%s.weight_g", src), nm.ckpt("%s.weight_v", src)));
-        St.up.w = decl_w(b, wn, RAD_F32, { ci, co, St.k }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
-                         grp_layer(kGrpAudio));
-        St.up.b = wcopy(b, nm.f("aud.s%d.up.bias", s), nm.ckpt("%s.bias", src), RAD_F32, { co },
-                        RAD_ACCESS_PER_TOKEN, kGrpAudio);
-        if (!St.up.w || !St.up.b) return RAD_E_INVAL;
-        St.up.op = rw(b, RAD_OP(b, "conv_t1d",
-                                RAD_PARAMS(RAD_RANGE("M", 1, m.a_rows[s]), RAD_INT("cin", ci),
-                                           RAD_INT("cout", co), RAD_INT("stride", St.rate),
-                                           RAD_INT("k", St.k), RAD_INT("pad", (St.k - St.rate) / 2),
-                                           RAD_STR("dtype", "f32")),
-                                RAD_WEIGHTS(St.up.w, St.up.b)),
-                      { m.b_aavg[s], m.b_acu[s] }, { m.b_ah[s + 1] });
-        if (!St.up.op || !St.op_cu) return RAD_E_INVAL;
-        m.b_at1[s + 1] = decl_b(b, nm.f("aud.s%d.t1", s), RAD_F32, { R, co });
-        m.b_at2[s + 1] = decl_b(b, nm.f("aud.s%d.t2", s), RAD_F32, { R, co });
-        for (int j = 0; j < 3; ++j) m.b_aamp[j][s + 1] = decl_b(b, nm.f("aud.s%d.amp%d", s, j), RAD_F32,
-                                                               { R, co });
-        for (int j = 0; j < 3; ++j) {
-            AmpBlock& A = St.amp[j];
-            const int64_t k = (int64_t)rk[(size_t)j];
-            const int ri = s * 3 + j;
-            for (int d = 0; d < 3; ++d) {
-                AmpUnit& U = A.u[d];
-                const char* bn = nm.f("aud.s%d.amp%d.d%d", s, j, d);
-                const char* bs = nm.ckpt("audio_vae.decoder.resblocks.%d", ri);
-                /* The unit reads the stage's input on its first dilation, its own running sum
-                 * after. */
-                const rad_buf x = d == 0 ? m.b_ah[s + 1] : m.b_aamp[j][s + 1];
-                RAD_ARCH_TRY(aact(b, nm, U.a1, nm.f("%s.act1", bn),
-                                  nm.ckpt("%s.activations.%d", bs, 2 * d), co, R, x, m.b_acu[s + 1],
-                                  m.b_at1[s + 1]));
-                RAD_ARCH_TRY(aconv(b, nm, U.c1, nm.f("%s.conv1", bn),
-                                   nm.ckpt("%s.convs1.%d", bs, d), co, co, k, kDil[d], true, true, R,
-                                   m.b_at1[s + 1], m.b_acu[s + 1], 0, m.b_at2[s + 1], "none"));
-                RAD_ARCH_TRY(aact(b, nm, U.a2, nm.f("%s.act2", bn),
-                                  nm.ckpt("%s.activations.%d", bs, 2 * d + 1), co, R, m.b_at2[s + 1],
-                                  m.b_acu[s + 1], m.b_at1[s + 1]));
-                RAD_ARCH_TRY(aconv(b, nm, U.c2, nm.f("%s.conv2", bn),
-                                   nm.ckpt("%s.convs2.%d", bs, d), co, co, k, 1, true, true, R,
-                                   m.b_at1[s + 1], m.b_acu[s + 1], x, m.b_aamp[j][s + 1], "none"));
-            }
-        }
-        m.b_aavg[s + 1] = decl_b(b, nm.f("aud.s%d.out", s), RAD_F32, { R, co });
-        St.op_sum = add_op(b, R, co, "f32", m.b_aamp[0][s + 1], m.b_aamp[1][s + 1], m.b_aavg[s + 1]);
-        St.op_avg = add_div_op(b, R, co, "f32", m.b_aavg[s + 1], m.b_aamp[2][s + 1], m.b_aavg[s + 1],
-                               3.0);
-        if (!St.op_sum || !St.op_avg) return RAD_E_INVAL;
+    for (int s = 0; s < 8; ++s) {
+        acu[s] = decl_b(b, nm.f("aud.cu%d", s), RAD_I32, { 3 });
+        m.op_acu[s] = cu_op(b, mult, acu[s]);
+        if (!m.op_acu[s]) return RAD_E_INVAL;
+        if (s < 7) mult *= rates[(size_t)s];
     }
-    const int64_t R7 = m.a_rows[7], c7 = dd >> 7;
-    RAD_ARCH_TRY(aact(b, nm, m.a_actpost, "aud.act_post", nm.ckpt("audio_vae.decoder.activation_post"),
-                      c7, R7, m.b_aavg[7], m.b_acu[7], m.b_at1[7]));
-    m.b_aout0 = decl_b(b, nm.f("aud.mono"), RAD_F32, { R7, 1 });
-    RAD_ARCH_TRY(aconv(b, nm, m.a_post, "aud.conv_post", "audio_vae.decoder.conv_post", c7, 1, 7, 1,
-                       true, false, R7, m.b_at1[7], m.b_acu[7], 0, m.b_aout0, "clamp"));
+    m.b_ain0 = decl_b(b, nm.f("aud.in"), RAD_F32, { m.maxA, ld });
+    RAD_ARCH_TRY(audio_codec::declare_bigvgan_conv(b, nm, m.a_in, "aud.in_proj",
+                                                   "audio_vae.dec_in_proj", kAudioC, ld, 1, 1,
+                                                   false, true, m.maxA, m.b_aden, acu[0], 0,
+                                                   m.b_ain0, kGrpAudio));
+
+    audio_codec::BigVganLayout lay{};
+    lay.wnorm            = true;
+    lay.in_name          = "conv_pre";
+    lay.out_name         = "conv_post";
+    lay.act_out          = "activation_post";
+    lay.act_decl         = "act_post";  /* the name every baked container holds it under */
+    lay.out_act          = "clamp";
+    lay.out_buf          = "mono";
+    lay.down_filter      = "downsample.lowpass.filter";
+    lay.up_src_fmt       = "%s.ups.%zu.0";
+    lay.res_src_fmt      = "%s.resblocks.%d";
+    lay.interleaved_acts = true;
+    RAD_ARCH_TRY(m.abv.declare(b, nm, lay, "aud", "audio_vae.decoder", ld, dd, 1, m.maxA,
+                               rates, ks, rk, m.b_ain0, acu, kGrpAudio));
+
+    const int64_t R7 = m.maxA * hop;
     m.b_audio = decl_b(b, nm.f("audio_out"), RAD_F32, { R7 / kAudioCh + 1, kAudioCh },
                        RAD_BUF_PERSIST);
     m.op_vmix = rw(b, RAD_OP(b, "interleave2",
                              RAD_PARAMS(RAD_RANGE("M", 1, R7 / kAudioCh), RAD_STR("dtype", "f32")),
                              RAD_NOWEIGHTS),
-                   { m.b_aout0 }, { m.b_audio });
-    return m.op_adenorm && m.op_acu0 && m.op_vmix ? RAD_OK : RAD_E_INVAL;
+                   { m.abv.wav }, { m.b_audio });
+    return m.op_adenorm && m.op_vmix ? RAD_OK : RAD_E_INVAL;
 }
 
 /* ================================================================== the video decoder */
@@ -2142,8 +1908,11 @@ static int declare_ups(RadBuilder* b, const RadModelMeta* meta, Model& m) {
 const int kVEncGeomN = 25, kAEncGeomN = 13;
 
 static bool venc_geom(int64_t frames, int64_t h, int64_t w, int32_t* out) {
-    if (frames < 1 || frames > kEncMaxFrames || h < kVaeRatio || w < kVaeRatio ||
-        h % kVaeRatio || w % kVaeRatio)
+    /* VAE downscales spatially by kVaeRatio (16) and op_ve_fold packs kPatch x kPatch (2x2)
+     * latent patches, so encoded pixel dimensions must be positive multiples of kVaeRatio * kPatch. */
+    const int64_t mult = (int64_t)kVaeRatio * kPatch;
+    if (frames < 1 || frames > kEncMaxFrames || h < mult || w < mult ||
+        h % mult || w % mult)
         return false;
     const int64_t clip = frames == 1 ? 1 : kVaeClipLength;
     const int64_t n_clips = frames == 1 ? 1 : (frames + kVaeClipLength - 1) / kVaeClipLength;
@@ -2224,9 +1993,24 @@ static rad_op venc_conv(RadBuilder* b, int64_t M, int64_t cin, int64_t cout, int
                              RAD_PARAMS(RAD_RANGE("M", 1, M), RAD_INT("cin", cin),
                                         RAD_INT("cout", cout), RAD_INT("k", k), RAD_INT("kt", k),
                                         RAD_INT("causal", 1), RAD_INT("reflect", 1),
+                                        RAD_INT("stride", 1), RAD_INT("stride_t", 1),
+                                        RAD_STR("pad", "same"), RAD_STR("tpad", "zero"),
+                                        RAD_INT("tpre", 0),
                                         RAD_STR("dtype", "bf16")),
                              RAD_WEIGHTS(w, bias));
     return res ? rw(b, op, { x, res }, { y }) : rw(b, op, { x }, { y });
+}
+
+static rad_op venc_pointwise(RadBuilder* b, int64_t rows, int64_t cin, int64_t cout,
+                            rad_weight w, rad_weight bias) {
+    if (!w || !bias) return 0;
+    return RAD_OP(b, "conv3d_ndhwc",
+                  RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("cin", cin), RAD_INT("cout", cout),
+                             RAD_INT("k", 1), RAD_INT("kt", 1), RAD_INT("causal", 0),
+                             RAD_INT("reflect", 0), RAD_INT("stride", 1), RAD_INT("stride_t", 1),
+                             RAD_STR("pad", "same"), RAD_STR("tpad", "zero"), RAD_INT("tpre", 0),
+                             RAD_STR("dtype", "bf16")),
+                  RAD_WEIGHTS(w, bias));
 }
 
 /* GroupNorm over a level's whole clip volume, then SiLU. */
@@ -2238,7 +2022,9 @@ static rad_op venc_gn(RadBuilder* b, int64_t M, int64_t n, int64_t G, double eps
                                         RAD_INT("groups", G), RAD_F64("eps", eps),
                                         RAD_STR("act", "silu"), RAD_STR("dtype", "bf16")),
                              RAD_WEIGHTS(w, bias));
-    return rw(b, op, { x, st }, { y, st });
+    /* Statistics are workspace initialized by this launch, not an input from a
+     * previous op. Recording them as a read creates a false external dependency. */
+    return rw(b, op, { x }, { y, st });
 }
 
 /* The video VAE's encoder (AutoencoderKLMiniMaxH3), when the container carries it: pixels in
@@ -2273,12 +2059,17 @@ static int declare_venc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                         "levels of two blocks, 17-frame clips, reflect padding)\n");
         return RAD_E_UNSUPPORTED;
     }
+    /* venc_geom and the issued level volumes implement this released stride pattern. */
+    static constexpr int kSpaceDown[] = {2, 2, 2, 2, 1, 1};
+    static constexpr int kTimeDown[] = {1, 2, 2, 1, 1, 1};
     for (size_t i = 0; i < 6; ++i)
-        if ((int64_t)dims[i] % G || ((int64_t)sds[i] != 1 && (int64_t)sds[i] != 2) ||
-            ((int64_t)tds[i] != 1 && (int64_t)tds[i] != 2))
+        if ((int64_t)dims[i] % G || sds[i] != kSpaceDown[i] || tds[i] != kTimeDown[i]) {
+            fprintf(stderr, "radiance: minimaxh3: video encoder channels must divide the "
+                            "normalization groups and downsample factors must match the release\n");
             return RAD_E_UNSUPPORTED;
+        }
     m.venc = true;
-    /* Read once a media, so they live in pinned host memory like the text encoder. */
+    /* Read once per media; placement can serve the device or reference CPU reader. */
     const int acc = RAD_ACCESS_PER_REQUEST;
     const int gv = kGrpVenc;
     auto wt = [&](const char* dn, const char* src, std::initializer_list<int64_t> shape) {
@@ -2288,11 +2079,6 @@ static int declare_venc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     auto wb = [&](const char* dn, const char* src, std::initializer_list<int64_t> shape) {
         return wcopy(b, dn, src, RAD_BF16, shape, acc, gv);
     };
-    /* conv_in's and the k=1 convolutions', f32, read by a host kernel (kGrpVencH). */
-    auto wh = [&](const char* dn, const char* src, std::initializer_list<int64_t> shape) {
-        return wcopy(b, dn, src, RAD_F32, shape, acc, kGrpVencH);
-    };
-
     /* Each level's frames, rows and rows a frame: a full clip at 256 x 256, or a frame of the
      * canvas, whichever is more. */
     int64_t tf[6], sd[6] = { 1, 1, 1, 1, 1, 1 }, R[6], PF[6];
@@ -2324,9 +2110,8 @@ static int declare_venc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.ve_fold_mul = join_list(fm);
     m.ve_fold_add = join_list(fa);
     m.b_epix32 = decl_b(b, nm.f("venc.pix32"), RAD_F32, { Rmax, 3 });
-    /* conv_in and the k=1 projections run on the host. Their activation operands must be
-     * pinned host buffers too: joining a device queue does not make its VRAM CPU-readable.
-     * Device convolutions can read/write these boundary buffers over the link in place. */
+    /* Boundary buffers remain pinned and GPU-addressable, so the reference CPU rows and
+     * device convolutions can use the same graph without treating VRAM as CPU-readable. */
     m.b_epix = decl_b(b, nm.f("venc.pix"), RAD_BF16, { Rmax, 3 },
                       RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
     m.b_egn = decl_b(b, nm.f("venc.gn"), RAD_F32, { G * (2 + 3 * 1024) });
@@ -2347,15 +2132,11 @@ static int declare_venc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                      RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
     m.b_eqt = decl_b(b, nm.f("venc.qt"), RAD_BF16, { m.enc_tiles * (int64_t)kTile * kTile, 48 },
                      RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
-    m.ve_qw = wh(nm.f("venc.q.weight"), nm.ckpt("vae.quant_conv.weight"), { 48, 48, 1, 1, 1 });
-    m.ve_qb = wh(nm.f("venc.q.bias"), nm.ckpt("vae.quant_conv.bias"), { 48 });
+    m.ve_qw = wt(nm.f("venc.q.weight"), nm.ckpt("vae.quant_conv.weight"), { 48, 48, 1, 1, 1 });
+    m.ve_qb = wt(nm.f("venc.q.bias"), nm.ckpt("vae.quant_conv.bias"), { 48 });
     /* The whole-canvas pass writes b_eq2; the tiled pass writes a tile's slice of b_eqt, which
      * op_vt_join blends into b_eq2. */
-    m.op_ve_q = rw(b, RAD_OP(b, "conv3d_ndhwc",
-                             RAD_PARAMS(RAD_RANGE("M", 1, R[5]), RAD_INT("cin", 48),
-                                        RAD_INT("cout", 48), RAD_INT("k", 1), RAD_INT("kt", 1),
-                                        RAD_STR("dtype", "bf16")),
-                             RAD_WEIGHTS(m.ve_qw, m.ve_qb)),
+    m.op_ve_q = rw(b, venc_pointwise(b, R[5], 48, 48, m.ve_qw, m.ve_qb),
                    { m.b_eq48 }, { m.b_eq2, m.b_eqt });
     if (!m.op_ve_q) return RAD_E_INVAL;
     m.op_ve_pix = rw(b, RAD_OP(b, "chan_affine",
@@ -2369,8 +2150,8 @@ static int declare_venc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.op_ve_pcast = cast_op(b, Rmax, 3, "f32", "bf16", m.b_epix32, m.b_epix);
     /* Mapped by the presence check above. */
     m.ve_cinw = decl_w(b, nm.f("venc.cin.weight"), RAD_F32, { (int64_t)dims[0], 3, 3, 3, 3 },
-                       acc, RAD_SHARD_NONE, grp_layer(kGrpVencH));
-    m.ve_cinb = wh(nm.f("venc.cin.bias"), nm.ckpt("vae.encoder.conv_in.bias"), { (int64_t)dims[0] });
+                       acc, RAD_SHARD_NONE, grp_layer(gv));
+    m.ve_cinb = wt(nm.f("venc.cin.bias"), nm.ckpt("vae.encoder.conv_in.bias"), { (int64_t)dims[0] });
     if (!m.op_ve_pix || !m.op_ve_pcast) return RAD_E_INVAL;
     m.v_lv.reserve(6);
     for (int L = 0; L < 6; ++L) {
@@ -2379,7 +2160,11 @@ static int declare_venc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
         const int64_t cout = (int64_t)dims[L], cin = L == 0 ? cout : (int64_t)dims[L - 1];
         const bool sc = L > 0 && cout != cin;
         E.cin = cin, E.cout = cout, E.rows = R[L], E.pf = PF[L], E.frames = tf[L];
-        E.a = decl_b(b, nm.f("venc.l%d.a", L), RAD_BF16, { R[L], cout },
+        const bool downsampled = L > 0 && (sds[L - 1] == 2 || tds[L - 1] == 2);
+        /* Without a downsample or channel shortcut, this level continues the previous
+         * residual stream directly; a fresh buffer would have no producer. */
+        E.a = L > 0 && !sc && !downsampled ? m.v_lv[(size_t)L - 1].a :
+              decl_b(b, nm.f("venc.l%d.a", L), RAD_BF16, { R[L], cout },
                      RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
         E.b = decl_b(b, nm.f("venc.l%d.b", L), RAD_BF16, { R[L], cout });
         E.c = decl_b(b, nm.f("venc.l%d.c", L), RAD_BF16, { R[L], cout });
@@ -2387,20 +2172,15 @@ static int declare_venc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
          * downsampler before it writes, or which is the level before's stream where there is
          * none. */
         if (sc) {
-            const bool dn_in = (int64_t)sds[L - 1] == 2 || (int64_t)tds[L - 1] == 2;
-            E.in = dn_in ? decl_b(b, nm.f("venc.l%d.in", L), RAD_BF16, { R[L], cin },
+            E.in = downsampled ? decl_b(b, nm.f("venc.l%d.in", L), RAD_BF16, { R[L], cin },
                                  RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST)
                          : m.v_lv[(size_t)L - 1].a;
             const char* sc_src = nm.ckpt("vae.encoder.down_blocks.%d.resnets.0.conv_shortcut", L);
-            E.scw = wh(nm.f("venc.l%d.sc.weight", L), nm.ckpt("%s.weight", sc_src),
+            E.scw = wt(nm.f("venc.l%d.sc.weight", L), nm.ckpt("%s.weight", sc_src),
                        { cout, cin, 1, 1, 1 });
-            E.scb = wh(nm.f("venc.l%d.sc.bias", L), nm.ckpt("%s.bias", sc_src), { cout });
+            E.scb = wt(nm.f("venc.l%d.sc.bias", L), nm.ckpt("%s.bias", sc_src), { cout });
             if (!E.scw || !E.scb) return RAD_E_INVAL;
-            E.op_sc = rw(b, RAD_OP(b, "conv3d_ndhwc",
-                                   RAD_PARAMS(RAD_RANGE("M", 1, R[L]), RAD_INT("cin", cin),
-                                              RAD_INT("cout", cout), RAD_INT("k", 1),
-                                              RAD_INT("kt", 1), RAD_STR("dtype", "bf16")),
-                                   RAD_WEIGHTS(E.scw, E.scb)),
+            E.op_sc = rw(b, venc_pointwise(b, R[L], cin, cout, E.scw, E.scb),
                          { E.in }, { E.a });
             if (!E.op_sc) return RAD_E_INVAL;
         }
@@ -2545,7 +2325,7 @@ static int declare_aenc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     /* Read once a media, as the video encoder's. */
     const int acc = RAD_ACCESS_PER_REQUEST;
     const int ga = kGrpAenc;
-    /* The snake alphas: `snake` in f32 is a host kernel (kGrpVencH). */
+    /* The snake alphas are read by a host kernel. */
     const int gh = kGrpAencH;
     static const int64_t kStr[5] = { 2, 4, 4, 5, 5 };
     for (int i = 0; i < 5; ++i)
@@ -2565,30 +2345,55 @@ static int declare_aenc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.ae_norm_mul = join_list(nm_);
     m.ae_norm_add = join_list(na);
 
+    auto snake_op = [&](int64_t rows, int64_t n, rad_weight alpha, rad_buf in, rad_buf out) {
+        return rw(b, RAD_OP(b, "snake",
+                            RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),
+                                       RAD_STR("dtype", "f32")),
+                            RAD_WEIGHTS(alpha)),
+                  { in }, { out });
+    };
+    auto wnorm_conv_f32 = [&](const char* dn_stem, const char* src_stem, int64_t rows,
+                              int64_t cin, int64_t cout, int64_t k, int64_t dil,
+                              rad_weight* w, rad_weight* bias,
+                              std::initializer_list<rad_buf> reads, rad_buf out) -> rad_op {
+        const char* wn = nm.f("%s.weight", dn_stem);
+        if (map_wnorm(b, wn, nm.ckpt("%s.weight_g", src_stem),
+                      nm.ckpt("%s.weight_v", src_stem)) < 0)
+            return 0;
+        *w = decl_w(b, wn, RAD_F32, { cout, cin, k }, acc, RAD_SHARD_NONE, grp_layer(ga));
+        *bias = wcopy(b, nm.f("%s.bias", dn_stem), nm.ckpt("%s.bias", src_stem), RAD_F32,
+                      { cout }, acc, ga);
+        if (!*w || !*bias) return 0;
+        return rw(b, RAD_OP(b, "conv1d",
+                            RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("cin", cin),
+                                       RAD_INT("cout", cout), RAD_INT("k", k), RAD_INT("dil", dil),
+                                       RAD_STR("act", "none"), RAD_STR("dtype", "f32")),
+                            RAD_WEIGHTS(*w, *bias)),
+                  reads, { out });
+    };
+
     /* conv_in: a sample a row. */
-    const char* bs = nm.ckpt("audio_vae.encoder.block.0");
-    RAD_ARCH_TRY(map_wnorm(b, nm.f("aenc.cin.weight"), nm.ckpt("%s.weight_g", bs),
-                           nm.ckpt("%s.weight_v", bs)));
-    m.ae_cinw = decl_w(b, nm.f("aenc.cin.weight"), RAD_F32, { 64, 1, 7 }, acc, RAD_SHARD_NONE,
-                       grp_layer(ga));
-    m.ae_cinb = wcopy(b, nm.f("aenc.cin.bias"), nm.ckpt("%s.bias", bs), RAD_F32, { 64 }, acc, ga);
-    m.b_ax[0] = decl_b(b, nm.f("aenc.x0"), RAD_F32, { nn[0], 64 });
-    if (!m.ae_cinw || !m.ae_cinb || !m.b_ax[0]) return RAD_E_INVAL;
-    m.op_ae_cin = rw(b, RAD_OP(b, "conv1d",
-                               RAD_PARAMS(RAD_RANGE("M", 1, nn[0]), RAD_INT("cin", 1),
-                                          RAD_INT("cout", 64), RAD_INT("k", 7), RAD_INT("dil", 1),
-                                          RAD_STR("act", "none"), RAD_STR("dtype", "f32")),
-                               RAD_WEIGHTS(m.ae_cinw, m.ae_cinb)),
-                     {}, { m.b_ax[0] });
+    /* The f32 snakes run on the host (libr4d has only a bf16 one), so every buffer a snake
+     * reads or writes must be a pinned host buffer: joining a device queue does not make its
+     * VRAM CPU-readable (see declare_venc). The device convolutions read and write them over
+     * the link. */
+    m.b_ax[0] = decl_b(b, nm.f("aenc.x0"), RAD_F32, { nn[0], 64 },
+                       RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
+    if (!m.b_ax[0]) return RAD_E_INVAL;
+    m.op_ae_cin = wnorm_conv_f32("aenc.cin", "audio_vae.encoder.block.0", nn[0], 1, 64, 7, 1,
+                                 &m.ae_cinw, &m.ae_cinb, {}, m.b_ax[0]);
     if (!m.op_ae_cin) return RAD_E_INVAL;
 
     for (int blk = 0; blk < 5; ++blk) {
         Model::AEncBlk& A = m.ae_blk[blk];
         const int64_t u = uu[blk], d = u * 2, np = nn[blk], no = nn[blk + 1];
         const int64_t s = kStr[blk];
-        m.b_et1[blk] = decl_b(b, nm.f("aenc.t1_%d", blk), RAD_F32, { np, u });
-        m.b_et2[blk] = decl_b(b, nm.f("aenc.t2_%d", blk), RAD_F32, { np, u });
-        m.b_ax[blk + 1] = decl_b(b, nm.f("aenc.x%d", blk + 1), RAD_F32, { no, d });
+        m.b_et1[blk] = decl_b(b, nm.f("aenc.t1_%d", blk), RAD_F32, { np, u },
+                              RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
+        m.b_et2[blk] = decl_b(b, nm.f("aenc.t2_%d", blk), RAD_F32, { np, u },
+                              RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
+        m.b_ax[blk + 1] = decl_b(b, nm.f("aenc.x%d", blk + 1), RAD_F32, { no, d },
+                                 RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
         A.bi = decl_b(b, nm.f("aenc.bf1_%d", blk), RAD_BF16, { np, u });
         A.bo = decl_b(b, nm.f("aenc.bf2_%d", blk), RAD_BF16, { no, d });
         if (!m.b_et1[blk] || !m.b_et2[blk] || !m.b_ax[blk + 1] || !A.bi || !A.bo)
@@ -2600,48 +2405,17 @@ static int declare_aenc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
             const char* us = nm.ckpt("audio_vae.encoder.block.%d.block.%d.block", blk + 1, r);
             U.a1 = wcopy(b, nm.f("aenc.b%d.u%d.a1", blk, r), nm.ckpt("%s.0.alpha", us), RAD_F32,
                          { u }, acc, gh);
-            if (!U.a1) return RAD_E_INVAL;
-            U.op_a1 = rw(b, RAD_OP(b, "snake",
-                                   RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("n", u),
-                                              RAD_STR("dtype", "f32")),
-                                   RAD_WEIGHTS(U.a1)),
-                         { m.b_ax[blk] }, { m.b_et1[blk] });
-            RAD_ARCH_TRY(map_wnorm(b, nm.f("aenc.b%d.u%d.c1.weight", blk, r),
-                                   nm.ckpt("%s.1.weight_g", us), nm.ckpt("%s.1.weight_v", us)));
-            U.c1w = decl_w(b, nm.f("aenc.b%d.u%d.c1.weight", blk, r), RAD_F32, { u, u, 7 }, acc,
-                           RAD_SHARD_NONE, grp_layer(ga));
-            U.c1b = wcopy(b, nm.f("aenc.b%d.u%d.c1.bias", blk, r), nm.ckpt("%s.1.bias", us),
-                          RAD_F32, { u }, acc, ga);
-            if (!U.c1w || !U.c1b) return RAD_E_INVAL;
-            U.op_c1 = rw(b, RAD_OP(b, "conv1d",
-                                   RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("cin", u),
-                                              RAD_INT("cout", u), RAD_INT("k", 7),
-                                              RAD_INT("dil", 2 * r + 1), RAD_STR("act", "none"),
-                                              RAD_STR("dtype", "f32")),
-                                   RAD_WEIGHTS(U.c1w, U.c1b)),
-                         { m.b_et1[blk] }, { m.b_et2[blk] });
             U.a2 = wcopy(b, nm.f("aenc.b%d.u%d.a2", blk, r), nm.ckpt("%s.2.alpha", us), RAD_F32,
                          { u }, acc, gh);
-            if (!U.a2) return RAD_E_INVAL;
-            U.op_a2 = rw(b, RAD_OP(b, "snake",
-                                   RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("n", u),
-                                              RAD_STR("dtype", "f32")),
-                                   RAD_WEIGHTS(U.a2)),
-                         { m.b_et2[blk] }, { m.b_et1[blk] });
-            RAD_ARCH_TRY(map_wnorm(b, nm.f("aenc.b%d.u%d.c2.weight", blk, r),
-                                   nm.ckpt("%s.3.weight_g", us), nm.ckpt("%s.3.weight_v", us)));
-            U.c2w = decl_w(b, nm.f("aenc.b%d.u%d.c2.weight", blk, r), RAD_F32, { u, u, 1 }, acc,
-                           RAD_SHARD_NONE, grp_layer(ga));
-            U.c2b = wcopy(b, nm.f("aenc.b%d.u%d.c2.bias", blk, r), nm.ckpt("%s.3.bias", us),
-                          RAD_F32, { u }, acc, ga);
-            if (!U.c2w || !U.c2b) return RAD_E_INVAL;
-            U.op_c2 = rw(b, RAD_OP(b, "conv1d",
-                                   RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("cin", u),
-                                              RAD_INT("cout", u), RAD_INT("k", 1),
-                                              RAD_INT("dil", 1), RAD_STR("act", "none"),
-                                              RAD_STR("dtype", "f32")),
-                                   RAD_WEIGHTS(U.c2w, U.c2b)),
-                         { m.b_et1[blk], m.b_ax[blk] }, { m.b_ax[blk] });
+            if (!U.a1 || !U.a2) return RAD_E_INVAL;
+            U.op_a1 = snake_op(R, u, U.a1, m.b_ax[blk], m.b_et1[blk]);
+            U.op_c1 = wnorm_conv_f32(nm.ckpt("aenc.b%d.u%d.c1", blk, r), nm.ckpt("%s.1", us),
+                                     R, u, u, 7, 2 * r + 1, &U.c1w, &U.c1b,
+                                     { m.b_et1[blk] }, m.b_et2[blk]);
+            U.op_a2 = snake_op(R, u, U.a2, m.b_et2[blk], m.b_et1[blk]);
+            U.op_c2 = wnorm_conv_f32(nm.ckpt("aenc.b%d.u%d.c2", blk, r), nm.ckpt("%s.3", us),
+                                     R, u, u, 1, 1, &U.c2w, &U.c2b,
+                                     { m.b_et1[blk], m.b_ax[blk] }, m.b_ax[blk]);
             if (!U.op_a1 || !U.op_c1 || !U.op_a2 || !U.op_c2) return RAD_E_INVAL;
         }
         /* The block's last snake, then the strided convolution in bf16. */
@@ -2649,19 +2423,14 @@ static int declare_aenc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
         A.al = wcopy(b, nm.f("aenc.b%d.al", blk), nm.ckpt("%s.3.alpha", ds), RAD_F32, { u }, acc,
                      gh);
         if (!A.al) return RAD_E_INVAL;
-        A.op_al = rw(b, RAD_OP(b, "snake",
-                               RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("n", u),
-                                          RAD_STR("dtype", "f32")),
-                               RAD_WEIGHTS(A.al)),
-                     { m.b_ax[blk] }, { m.b_et1[blk] });
+        A.op_al = snake_op(R, u, A.al, m.b_ax[blk], m.b_et1[blk]);
         A.op_ci = cast_op(b, R, u, "f32", "bf16", m.b_et1[blk], A.bi);
         RAD_ARCH_TRY(map_wnorm(b, nm.f("aenc.d%d.w", blk), nm.ckpt("%s.4.weight_g", ds),
                                nm.ckpt("%s.4.weight_v", ds)));
         A.dnw = decl_w(b, nm.f("aenc.d%d.w", blk), RAD_BF16, { d, u, 2 * s }, acc, RAD_SHARD_NONE,
                        grp_layer(ga));
-        RAD_ARCH_TRY(map_copy(b, nm.f("aenc.d%d.b", blk), nm.ckpt("%s.4.bias", ds)));
-        A.dnb = decl_w(b, nm.f("aenc.d%d.b", blk), RAD_BF16, { d }, acc, RAD_SHARD_NONE,
-                       grp_layer(ga));
+        A.dnb = wcopy(b, nm.f("aenc.d%d.b", blk), nm.ckpt("%s.4.bias", ds), RAD_BF16, { d }, acc,
+                      ga);
         if (!A.dnw || !A.dnb) return RAD_E_INVAL;
         A.op_dn = rw(b, RAD_OP(b, "conv1d",
                                RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("cin", u),
@@ -2677,56 +2446,36 @@ static int declare_aenc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
 
     /* The last snake and convolution, then the attention block. */
     const int64_t T = nn[5];
-    const char* f6 = nm.ckpt("audio_vae.encoder.block.6");
-    const char* f7 = nm.ckpt("audio_vae.encoder.block.7");
-    m.ae_al6 = wcopy(b, nm.f("aenc.al6"), nm.ckpt("%s.alpha", f6), RAD_F32, { ld }, acc, gh);
-    RAD_ARCH_TRY(map_wnorm(b, nm.f("aenc.fin.weight"), nm.ckpt("%s.weight_g", f7),
-                           nm.ckpt("%s.weight_v", f7)));
-    m.ae_finw = decl_w(b, nm.f("aenc.fin.weight"), RAD_F32, { ld, ld, 3 }, acc, RAD_SHARD_NONE,
-                       grp_layer(ga));
-    m.ae_finb = wcopy(b, nm.f("aenc.fin.bias"), nm.ckpt("%s.bias", f7), RAD_F32, { ld }, acc, ga);
-    m.b_a6t = decl_b(b, nm.f("aenc.snk6"), RAD_F32, { T, ld });
+    m.ae_al6 = wcopy(b, nm.f("aenc.al6"), nm.ckpt("audio_vae.encoder.block.6.alpha"), RAD_F32,
+                     { ld }, acc, gh);
+    m.b_a6t = decl_b(b, nm.f("aenc.snk6"), RAD_F32, { T, ld },
+                     RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
     m.b_ax6 = decl_b(b, nm.f("aenc.x6"), RAD_F32, { T, ld });
-    if (!m.ae_al6 || !m.ae_finw || !m.ae_finb || !m.b_a6t || !m.b_ax6) return RAD_E_INVAL;
-    m.op_ae_snk6 = rw(b, RAD_OP(b, "snake",
-                                RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", ld),
-                                           RAD_STR("dtype", "f32")),
-                                RAD_WEIGHTS(m.ae_al6)),
-                      { m.b_ax[5] }, { m.b_a6t });
-    m.op_ae_fin = rw(b, RAD_OP(b, "conv1d",
-                               RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("cin", ld),
-                                          RAD_INT("cout", ld), RAD_INT("k", 3), RAD_INT("dil", 1),
-                                          RAD_STR("act", "none"), RAD_STR("dtype", "f32")),
-                               RAD_WEIGHTS(m.ae_finw, m.ae_finb)),
-                     { m.b_a6t }, { m.b_ax6 });
+    if (!m.ae_al6 || !m.b_a6t || !m.b_ax6) return RAD_E_INVAL;
+    m.op_ae_snk6 = snake_op(T, ld, m.ae_al6, m.b_ax[5], m.b_a6t);
+    m.op_ae_fin = wnorm_conv_f32("aenc.fin", "audio_vae.encoder.block.7", T, ld, ld, 3, 1,
+                                 &m.ae_finw, &m.ae_finb, { m.b_a6t }, m.b_ax6);
     if (!m.op_ae_snk6 || !m.op_ae_fin) return RAD_E_INVAL;
 
     /* The attention block, bf16: LayerNorms over the 2048-wide stream, qkv (the checkpoint's q,
      * zero k and v biases joined), eight causal heads averaged, pooled to 32 and projected; then
      * the gated MLP. */
     const char* pb = nm.ckpt("audio_vae.pre_block");
-    auto pw_ = [&](const char* dn, const char* src, uint32_t dt,
-                   std::initializer_list<int64_t> shape) {
-        return wcopy(b, nm.f("aenc.pb.%s", dn), nm.ckpt("%s.%s", pb, src), dt, shape, acc, ga);
+    auto pw_wb = [&](rad_weight* w, rad_weight* bias, const char* dw, const char* db,
+                     const char* src, std::initializer_list<int64_t> sh) -> int {
+        *w = wcopy(b, nm.f("aenc.pb.%s", dw), nm.ckpt("%s.%s.weight", pb, src), RAD_BF16, sh,
+                   acc, ga);
+        *bias = wcopy(b, nm.f("aenc.pb.%s", db), nm.ckpt("%s.%s.bias", pb, src), RAD_BF16,
+                      { *sh.begin() }, acc, ga);
+        return *w && *bias ? RAD_OK : RAD_E_INVAL;
     };
-    m.p_ln1w = pw_("ln1w", "norm1.weight", RAD_BF16, { ld });
-    m.p_ln1b = pw_("ln1b", "norm1.bias", RAD_BF16, { ld });
-    m.p_ln3w = pw_("ln3w", "norm3.weight", RAD_BF16, { ld });
-    m.p_ln3b = pw_("ln3b", "norm3.bias", RAD_BF16, { ld });
-    m.p_ln2w = pw_("ln2w", "norm2.weight", RAD_BF16, { kAudioC });
-    m.p_ln2b = pw_("ln2b", "norm2.bias", RAD_BF16, { kAudioC });
-    m.p_mlw = pw_("mlnw", "mlp.norm.weight", RAD_BF16, { kAudioC });
-    m.p_mlb = pw_("mlnb", "mlp.norm.bias", RAD_BF16, { kAudioC });
-    m.p_prw = pw_("prw", "proj.weight", RAD_BF16, { kAudioC, ld });
-    m.p_prb = pw_("prb", "proj.bias", RAD_BF16, { kAudioC });
-    m.p_apw = pw_("apw", "attn.proj.weight", RAD_BF16, { kAudioC, kAudioC });
-    m.p_apb = pw_("apb", "attn.proj.bias", RAD_BF16, { kAudioC });
-    m.p_w2w = pw_("w2w", "mlp.w2.weight", RAD_BF16, { kAudioC, 2 * kAudioC });
-    m.p_w2b = pw_("w2b", "mlp.w2.bias", RAD_BF16, { kAudioC });
-    if (!m.p_ln1w || !m.p_ln1b || !m.p_ln3w || !m.p_ln3b || !m.p_ln2w || !m.p_ln2b ||
-        !m.p_mlw || !m.p_mlb || !m.p_prw || !m.p_prb || !m.p_apw || !m.p_apb || !m.p_w2w ||
-        !m.p_w2b)
-        return RAD_E_INVAL;
+    RAD_ARCH_TRY(pw_wb(&m.p_ln1w, &m.p_ln1b, "ln1w", "ln1b", "norm1", { ld }));
+    RAD_ARCH_TRY(pw_wb(&m.p_ln3w, &m.p_ln3b, "ln3w", "ln3b", "norm3", { ld }));
+    RAD_ARCH_TRY(pw_wb(&m.p_ln2w, &m.p_ln2b, "ln2w", "ln2b", "norm2", { kAudioC }));
+    RAD_ARCH_TRY(pw_wb(&m.p_mlw, &m.p_mlb, "mlnw", "mlnb", "mlp.norm", { kAudioC }));
+    RAD_ARCH_TRY(pw_wb(&m.p_prw, &m.p_prb, "prw", "prb", "proj", { kAudioC, ld }));
+    RAD_ARCH_TRY(pw_wb(&m.p_apw, &m.p_apb, "apw", "apb", "attn.proj", { kAudioC, kAudioC }));
+    RAD_ARCH_TRY(pw_wb(&m.p_w2w, &m.p_w2b, "w2w", "w2b", "mlp.w2", { kAudioC, 2 * kAudioC }));
     RAD_ARCH_TRY(map_copy(b, nm.f("aenc.pb.qkvw"), nm.ckpt("%s.attn.qkv.weight", pb)));
     m.p_qkvw = decl_w(b, nm.f("aenc.pb.qkvw"), RAD_BF16, { 3 * ld, ld }, acc, RAD_SHARD_NONE,
                       grp_layer(ga));
@@ -3165,46 +2914,27 @@ static void step_cond(RadCtx* c, const RadBatch* batch, const Model& m) {
     const RadVideoGenBatch* V = batch->vgen_b;
     const Geom& g = m.gt;
     const int64_t T = batch->n_tok, lane = V->lane, S = V->n_steps;
-    const int64_t q_dim = g.q_dim(), kv_dim = g.kv_dim();
     const int64_t nmm = batch->n_mm_rows;
     if (m.media && batch->enc_n_patch > 0) m.tv.step(c, batch);
-    RAD_ISSUE(c, m.op_embed, praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok), brows(m.b_tx, T));
+    m.te_buf.step_embed(c, batch->token_ids, T);
     if (m.media && nmm > 0)
         RAD_ISSUE_N(c, m.op_mm, nmm, brows(m.tv.b_out, nmm), praw(batch->mm_rows, RAD_I32, nmm),
-                    brows(m.b_tx, T));
+                    brows(m.te_buf.b_tx, T));
     /* A prompt with pictures has M-RoPE positions. */
     const RadOperand pos = batch->rope_pos ? praw2(batch->rope_pos, RAD_I32, 3, T)
                                            : praw(batch->positions, RAD_I32, T);
     const RadOperand cu = praw(batch->cu_seqlens, RAD_I32, 2);
     for (size_t li = 0; li < m.te.size(); ++li) {
-        const TeLayer& L = m.te[li];
-        RAD_ISSUE(c, L.op_n1, brows(m.b_tx, T), RAD_W(L.w_n1), brows(m.a_th.x, T));
-        L.q_h.step(c, T);
-        L.qkv.step(c, m.a_th, m.b_tkv, T);
-        RAD_ISSUE(c, batch->rope_pos ? L.op_qkr_m : L.op_qkr, brows(m.b_tkv, T), pos,
-                  RAD_W(L.w_qn), RAD_W(L.w_kn));
-        RAD_ISSUE_N(c, L.op_attn, T, bcol(m.b_tkv, 0, q_dim, T), bcol(m.b_tkv, q_dim, kv_dim, T),
-                    bcol(m.b_tkv, q_dim + kv_dim, kv_dim, T), cu, brows(m.a_tattn.x, T));
-        L.q_attn.step(c, T);
-        L.o.step(c, m.a_tattn, m.b_th2, T);
-        if (L.op_ar1) RAD_ISSUE_N(c, L.op_ar1, T * g.n_embd, brows(m.b_th2, T), RAD_NONE);
-        RAD_ISSUE(c, L.op_add1, brows(m.b_tx, T), brows(m.b_th2, T), brows(m.b_tx, T));
-        RAD_ISSUE(c, L.op_n2, brows(m.b_tx, T), RAD_W(L.w_n2), brows(m.a_th.x, T));
-        L.q_h2.step(c, T);
-        L.gate_up.step(c, m.a_th, m.b_tgu, T);
-        L.gq.step(c, m.b_tgu, T);
-        L.down.step(c, m.a_tffn, m.b_th2, T);
-        if (L.op_ar2) RAD_ISSUE_N(c, L.op_ar2, T * g.n_embd, brows(m.b_th2, T), RAD_NONE);
-        RAD_ISSUE(c, L.op_add2, brows(m.b_tx, T), brows(m.b_th2, T), brows(m.b_tx, T));
+        m.te[li].step(c, g, m.te_buf, T, pos, cu, nullptr, batch->rope_pos != nullptr);
         /* Deepstack: tap l joins the pictures' rows after layer l. */
         if (m.media && nmm > 0 && (int)li < m.tv.n_ds)
             RAD_ISSUE_N(c, m.op_ds[li], nmm, brows(m.tv.b_ds[li], nmm),
-                        praw(batch->mm_rows, RAD_I32, nmm), brows(m.b_tx, T));
+                        praw(batch->mm_rows, RAD_I32, nmm), brows(m.te_buf.b_tx, T));
     }
 
     const Geom& r = m.gr;
     const int64_t D = m.D, qd = r.q_dim();
-    RAD_ISSUE_N(c, m.op_ce, T, brows(m.b_tx, T), RAD_W(m.w_ce), RAD_W(m.b_ce), RAD_NONE,
+    RAD_ISSUE_N(c, m.op_ce, T, brows(m.te_buf.b_tx, T), RAD_W(m.w_ce), RAD_W(m.b_ce), RAD_NONE,
                 brows(m.b_rh, T));
     for (const RefBlock& R : m.rb) {
         RAD_ISSUE_N(c, R.op_n1, T, brows(m.b_rh, T), RAD_W(R.w_n1), brows(m.a_rh.x, T));
@@ -3570,45 +3300,17 @@ static void step_audio(RadCtx* c, const RadBatch* batch, const Model& m) {
     const RadVideoGenBatch* V = batch->vgen_b;
     const int64_t lane = V->lane, na = V->geom.n_audio, r0 = kAudioCh * na;
     const RadOperand nlen = praw(V->geom_d + RAD_VGEOM_N_AUDIO, RAD_I32, 1);
-    auto conv = [&](const AConv& k, rad_buf x, rad_buf res, rad_buf y, int64_t R, rad_buf cu) {
-        RAD_ISSUE_N(c, k.op, R, brows(x, R), RAD_W(k.w), brows(cu, 3), res ? brows(res, R) : RAD_NONE,
-                    brows(y, R), k.b ? RAD_W(k.b) : RAD_NONE);
-    };
-    auto act = [&](const AAct& a, rad_buf x, rad_buf y, int64_t R, rad_buf cu) {
-        RAD_ISSUE_N(c, a.op, R, brows(x, R), RAD_W(a.alpha), RAD_W(a.beta), RAD_W(a.up),
-                    RAD_W(a.down), brows(cu, 3), brows(y, R));
-    };
     RAD_ISSUE_N(c, m.op_adenorm, r0, brow_slice(m.b_astate, lane * m.maxA, r0, kAudioC),
                 brows(m.b_aden, r0));
-    RAD_ISSUE_N(c, m.op_acu0, 3, nlen, brows(m.b_acu[0], 3));
-    conv(m.a_in, m.b_aden, 0, m.b_ain0, r0, m.b_acu[0]);
-    conv(m.a_pre, m.b_ain0, 0, m.b_aavg[0], r0, m.b_acu[0]);
+    RAD_ISSUE_N(c, m.op_acu[0], 3, nlen, brows(m.abv.cu[0], 3));
+    audio_codec::step_bigvgan_conv(c, m.a_in, m.b_aden, 0, m.b_ain0, r0, m.abv.cu[0], 3);
+    m.abv.step(c, r0, 3, [&](size_t s) {
+        if (s > 0) RAD_ISSUE_N(c, m.op_acu[s], 3, nlen, brows(m.abv.cu[s], 3));
+    });
     int64_t rows = r0;
-    for (int s = 0; s < 7; ++s) {
-        const AStage& St = m.ast[s];
-        const int64_t R = rows * St.rate;
-        RAD_ISSUE_N(c, St.op_cu, 3, nlen, brows(m.b_acu[s + 1], 3));
-        RAD_ISSUE_N(c, St.up.op, rows, brows(m.b_aavg[s], rows), RAD_W(St.up.w), RAD_W(St.up.b),
-                    brows(m.b_acu[s], 3), brows(m.b_ah[s + 1], R));
-        for (int j = 0; j < 3; ++j)
-            for (int d = 0; d < 3; ++d) {
-                const AmpUnit& U = St.amp[j].u[d];
-                const rad_buf x = d == 0 ? m.b_ah[s + 1] : m.b_aamp[j][s + 1];
-                act(U.a1, x, m.b_at1[s + 1], R, m.b_acu[s + 1]);
-                conv(U.c1, m.b_at1[s + 1], 0, m.b_at2[s + 1], R, m.b_acu[s + 1]);
-                act(U.a2, m.b_at2[s + 1], m.b_at1[s + 1], R, m.b_acu[s + 1]);
-                conv(U.c2, m.b_at1[s + 1], x, m.b_aamp[j][s + 1], R, m.b_acu[s + 1]);
-            }
-        RAD_ISSUE_N(c, St.op_sum, R, brows(m.b_aamp[0][s + 1], R), brows(m.b_aamp[1][s + 1], R),
-                    brows(m.b_aavg[s + 1], R));
-        RAD_ISSUE_N(c, St.op_avg, R, brows(m.b_aavg[s + 1], R), brows(m.b_aamp[2][s + 1], R),
-                    brows(m.b_aavg[s + 1], R));
-        rows = R;
-    }
-    act(m.a_actpost, m.b_aavg[7], m.b_at1[7], rows, m.b_acu[7]);
-    conv(m.a_post, m.b_at1[7], 0, m.b_aout0, rows, m.b_acu[7]);
+    for (int64_t r : m.abv.rates) rows *= r;
     const int64_t n = rows / kAudioCh;
-    RAD_ISSUE_N(c, m.op_vmix, n, brow_slice(m.b_aout0, 0, n, 1), brow_slice(m.b_aout0, n, n, 1),
+    RAD_ISSUE_N(c, m.op_vmix, n, brow_slice(m.abv.wav, 0, n, 1), brow_slice(m.abv.wav, n, n, 1),
                 brows(m.b_audio, n));
 }
 
@@ -3746,14 +3448,71 @@ static void step_upscale(RadCtx* c, const RadBatch* batch, const Model& m) {
                 brow_slice(m.b_astate, lane * m.maxA, arows, kAudioC));
 }
 
+/* Encode one causal volume, with GPU-readable pinned geometry and host-side issue sizes. */
+static void step_venc_volume(RadCtx* c, const Model& m, const int32_t* geom, int64_t frames,
+                             int64_t height, int64_t width, RadOperand pixels, RadOperand moments) {
+    const RadOperand stats = RAD_B(m.b_egn);
+    const int64_t half_t = (frames + 1) / 2, quarter_t = (half_t + 1) / 2;
+    const int64_t times[] = { frames, frames, half_t, quarter_t, quarter_t, quarter_t };
+    RadOperand level_geom[6];
+    int64_t rows[6];
+    for (int level = 0; level < 6; ++level) {
+        const int level_shape = std::min(level, 4);
+        const int scale = 1 << level_shape;
+        rows[level] = times[level] * (height / scale) * (width / scale);
+        level_geom[level] = praw(geom + 3 * level_shape, RAD_I32, 3);
+    }
+    const int64_t input_rows = rows[0];
+    RAD_ISSUE_N(c, m.op_ve_pix, input_rows, pixels, brows(m.b_epix32, input_rows));
+    RAD_ISSUE_N(c, m.op_ve_pcast, input_rows, brows(m.b_epix32, input_rows),
+                brows(m.b_epix, input_rows));
+    RAD_ISSUE_N(c, m.op_ve_cin, input_rows, brows(m.b_epix, input_rows), RAD_W(m.ve_cinw),
+                RAD_W(m.ve_cinb), level_geom[0], RAD_NONE, brows(m.v_lv[0].a, input_rows));
+    for (int level = 0; level < 6; ++level) {
+        const Model::VEncLevel& layer = m.v_lv[(size_t)level];
+        const int64_t n = rows[level];
+        const RadOperand gg = level_geom[level];
+        for (int blk = 0; blk < 2; ++blk) {
+            const Model::VEncBlock& block = layer.blk[blk];
+            const bool shortcut = blk == 0 && layer.op_sc;
+            const rad_buf input = shortcut ? layer.in : layer.a;
+            const rad_buf normalized = shortcut ? layer.in : layer.b;
+            /* The shortcut reads the raw input before norm1 overwrites it. */
+            if (shortcut)
+                RAD_ISSUE_N(c, layer.op_sc, n, brows(layer.in, n), RAD_W(layer.scw),
+                            RAD_W(layer.scb), gg, RAD_NONE, brows(layer.a, n));
+            RAD_ISSUE_N(c, block.op_n1, n, brows(input, n), RAD_W(block.n1w), RAD_W(block.n1b),
+                        RAD_NONE, stats, brows(normalized, n));
+            RAD_ISSUE_N(c, block.op_c1, n, brows(normalized, n), RAD_W(block.c1w), RAD_W(block.c1b),
+                        gg, RAD_NONE, brows(layer.c, n));
+            RAD_ISSUE_N(c, block.op_n2, n, brows(layer.c, n), RAD_W(block.n2w), RAD_W(block.n2b),
+                        RAD_NONE, stats, brows(layer.b, n));
+            RAD_ISSUE_N(c, block.op_c2, n, brows(layer.b, n), RAD_W(block.c2w), RAD_W(block.c2b),
+                        gg, brows(layer.a, n), brows(layer.a, n));
+        }
+        if (level < 4) {
+            const Model::VEncLevel& next = m.v_lv[(size_t)level + 1];
+            const rad_buf output = next.op_sc ? next.in : next.a;
+            RAD_ISSUE_N(c, layer.op_dn, rows[level + 1], brows(layer.a, n), RAD_W(layer.dnw),
+                        RAD_W(layer.dnb), gg, RAD_NONE, brows(output, rows[level + 1]));
+        }
+    }
+    const int64_t n = rows[5];
+    RAD_ISSUE_N(c, m.op_ve_nout, n, brows(m.v_lv[5].a, n), RAD_W(m.ve_now), RAD_W(m.ve_nob),
+                RAD_NONE, stats, brows(m.v_lv[5].b, n));
+    RAD_ISSUE_N(c, m.op_ve_cout, n, brows(m.v_lv[5].b, n), RAD_W(m.ve_coutw), RAD_W(m.ve_coutb),
+                level_geom[5], RAD_NONE, brows(m.b_eq48, n));
+    RAD_ISSUE_N(c, m.op_ve_q, n, brows(m.b_eq48, n), RAD_W(m.ve_qw), RAD_W(m.ve_qb),
+                level_geom[5], RAD_NONE, moments);
+}
+
 /* A picture larger than a tile, encoded as ComfyUI's vae.py tiled_encode does: overlapping tiles,
  * each through the trunk alone (GroupNorm sees only its tile), and each tile's moments blended
  * with its unblended top and left neighbours into the canvas (vtile_join). A tile's geometries are
  * its row of b_tplan, which vtile_plan writes as vae.py splits. Returns the slot row past the
  * media's latents. */
 static int64_t step_venc_tiled(RadCtx* c, const RadVideoGenBatch* V, const Model& m,
-                               const int32_t* gd, int64_t H, int64_t W, int64_t ppc,
-                               const RadOperand st, int64_t row0) {
+                               const int32_t* gd, int64_t H, int64_t W, int64_t ppc, int64_t row0) {
     const int64_t lat_h = H / kVaeRatio, lat_w = W / kVaeRatio;
     const std::vector<int64_t> ty = tile_starts(lat_h), tx = tile_starts(lat_w);
     const int64_t nh = (int64_t)ty.size(), nw = (int64_t)tx.size(), nt = nh * nw;
@@ -3784,54 +3543,9 @@ static int64_t step_venc_tiled(RadCtx* c, const RadVideoGenBatch* V, const Model
         const Tile& T = tl[t];
         const int64_t th = T.ny * kVaeRatio, tw = T.nx * kVaeRatio;   /* the tile, in pixels */
         const int64_t Rpix = th * tw, R5 = T.ny * T.nx;
-        int64_t R[6];
-        for (int L = 0; L < 6; ++L) {
-            const int64_t d = 1 << std::min(L, 4);   /* the level's spatial divisor */
-            R[L] = (th / d) * (tw / d);
-        }
-        /* The tile's plan row: its six {1, side, side} geometry entries, one frame deep. */
-        const int32_t* tr = tp + 22 * (int64_t)t;
-        const RadOperand gg[6] = { praw(tr + 4, RAD_I32, 3), praw(tr + 7, RAD_I32, 3),
-                                   praw(tr + 10, RAD_I32, 3), praw(tr + 13, RAD_I32, 3),
-                                   praw(tr + 16, RAD_I32, 3), praw(tr + 19, RAD_I32, 3) };
-        RAD_ISSUE_N(c, m.op_ve_pix, Rpix, brow_slice(m.b_vtile, T.prow, Rpix, 3),
-                    brows(m.b_epix32, Rpix));
-        RAD_ISSUE_N(c, m.op_ve_pcast, Rpix, brows(m.b_epix32, Rpix), brows(m.b_epix, Rpix));
-        RAD_ISSUE_N(c, m.op_ve_cin, Rpix, brows(m.b_epix, Rpix), RAD_W(m.ve_cinw),
-                    RAD_W(m.ve_cinb), gg[0], RAD_NONE, brows(m.v_lv[0].a, Rpix));
-        for (int L = 0; L < 6; ++L) {
-            const Model::VEncLevel& E = m.v_lv[(size_t)L];
-            const bool sc = E.op_sc;
-            for (int blk = 0; blk < 2; ++blk) {
-                const Model::VEncBlock& B = E.blk[blk];
-                const bool f0 = blk == 0 && sc;
-                const rad_buf xa = f0 ? E.in : E.a, nb = f0 ? E.in : E.b;
-                /* The shortcut convolves the raw input, before norm1 (as in the plain loop). */
-                if (f0)
-                    RAD_ISSUE_N(c, E.op_sc, R[L], brows(E.in, R[L]), RAD_W(E.scw), RAD_W(E.scb),
-                                gg[L], RAD_NONE, brows(E.a, R[L]));
-                RAD_ISSUE_N(c, B.op_n1, R[L], brows(xa, R[L]), RAD_W(B.n1w), RAD_W(B.n1b),
-                            RAD_NONE, st, brows(nb, R[L]));
-                RAD_ISSUE_N(c, B.op_c1, R[L], brows(nb, R[L]), RAD_W(B.c1w), RAD_W(B.c1b),
-                            gg[L], RAD_NONE, brows(E.c, R[L]));
-                RAD_ISSUE_N(c, B.op_n2, R[L], brows(E.c, R[L]), RAD_W(B.n2w), RAD_W(B.n2b),
-                            RAD_NONE, st, brows(E.b, R[L]));
-                RAD_ISSUE_N(c, B.op_c2, R[L], brows(E.b, R[L]), RAD_W(B.c2w), RAD_W(B.c2b),
-                            gg[L], brows(E.a, R[L]), brows(E.a, R[L]));
-            }
-            if (L < 4) {
-                const Model::VEncLevel& X = m.v_lv[(size_t)L + 1];
-                const rad_buf y = X.op_sc ? X.in : X.a;
-                RAD_ISSUE_N(c, E.op_dn, R[L + 1], brows(E.a, R[L]), RAD_W(E.dnw), RAD_W(E.dnb),
-                            gg[L], RAD_NONE, brows(y, R[L + 1]));
-            }
-        }
-        RAD_ISSUE_N(c, m.op_ve_nout, R5, brows(m.v_lv[5].a, R5), RAD_W(m.ve_now), RAD_W(m.ve_nob),
-                    RAD_NONE, st, brows(m.v_lv[5].b, R5));
-        RAD_ISSUE_N(c, m.op_ve_cout, R5, brows(m.v_lv[5].b, R5), RAD_W(m.ve_coutw),
-                    RAD_W(m.ve_coutb), gg[5], RAD_NONE, brows(m.b_eq48, R5));
-        RAD_ISSUE_N(c, m.op_ve_q, R5, brows(m.b_eq48, R5), RAD_W(m.ve_qw), RAD_W(m.ve_qb), gg[5],
-                    RAD_NONE, brow_slice(m.b_eqt, T.mrow, R5, 48));
+        /* Skip the origin and extents in the tile plan to reach the volume geometries. */
+        step_venc_volume(c, m, tp + 22 * (int64_t)t + 4, 1, th, tw,
+                         brow_slice(m.b_vtile, T.prow, Rpix, 3), brow_slice(m.b_eqt, T.mrow, R5, 48));
     }
     /* The blend over the canvas (gd's level-4/5 entry, in latents), then the plain path's fold:
      * the canvas has a one-clip encode's b_eq2 layout. */
@@ -3873,65 +3587,19 @@ static void step_venc(RadCtx* c, const RadBatch* batch, const Model& m) {
         rad_step_fail(c, "minimaxh3: a Vencode pass whose latents overflow the lane's slot");
         return;
     }
-    const RadOperand st = RAD_B(m.b_egn);
-    /* Each level's volume in the geometry; the last two levels have no downsampler between
-     * them. */
-    static const int kVOrg[6] = { 0, 3, 6, 9, 12, 12 };
     int64_t frow = row0;
     /* A one-frame media larger than a tile goes through the tiled path, as vae.py tiles its image
      * encodes; a clip never does, since venc_geom bounds its sides to kEncMaxSide. */
     const bool tiled = V->enc_frames == 1 && (H / kVaeRatio > kTile || W / kVaeRatio > kTile);
     if (tiled)
-        frow = step_venc_tiled(c, V, m, gd, H, W, ppc, st, row0);
+        frow = step_venc_tiled(c, V, m, gd, H, W, ppc, row0);
     else
     for (int64_t cc = 0; cc < n_clips; ++cc) {
         const bool last = cc == n_clips - 1;
         const int64_t R0 = (int64_t)g[0] * H * W;
-        const RadOperand gg[6] = { praw(gd + kVOrg[0], RAD_I32, 3), praw(gd + kVOrg[1], RAD_I32, 3),
-                                   praw(gd + kVOrg[2], RAD_I32, 3), praw(gd + kVOrg[3], RAD_I32, 3),
-                                   praw(gd + kVOrg[4], RAD_I32, 3), praw(gd + kVOrg[5], RAD_I32, 3) };
-        RAD_ISSUE_N(c, m.op_ve_pix, R0, praw2(V->enc_pixels + cc * R0 * 3, RAD_F32, R0, 3),
-                    brows(m.b_epix32, R0));
-        RAD_ISSUE_N(c, m.op_ve_pcast, R0, brows(m.b_epix32, R0), brows(m.b_epix, R0));
-        RAD_ISSUE_N(c, m.op_ve_cin, R0, brows(m.b_epix, R0), RAD_W(m.ve_cinw), RAD_W(m.ve_cinb),
-                    gg[0], RAD_NONE, brows(m.v_lv[0].a, R0));
-        for (int L = 0; L < 6; ++L) {
-            const Model::VEncLevel& E = m.v_lv[(size_t)L];
-            const int64_t R = (int64_t)g[kVOrg[L]] * g[kVOrg[L] + 1] * g[kVOrg[L] + 2];
-            const bool sc = E.op_sc;
-            for (int blk = 0; blk < 2; ++blk) {
-                const Model::VEncBlock& B = E.blk[blk];
-                const bool f0 = blk == 0 && sc;
-                const rad_buf xa = f0 ? E.in : E.a, nb = f0 ? E.in : E.b;
-                /* The shortcut convolves the raw input, so it runs before norm1 normalises `in` in
-                 * place. */
-                if (f0)
-                    RAD_ISSUE_N(c, E.op_sc, R, brows(E.in, R), RAD_W(E.scw), RAD_W(E.scb), gg[L],
-                                RAD_NONE, brows(E.a, R));
-                RAD_ISSUE_N(c, B.op_n1, R, brows(xa, R), RAD_W(B.n1w), RAD_W(B.n1b), RAD_NONE, st,
-                            brows(nb, R));
-                RAD_ISSUE_N(c, B.op_c1, R, brows(nb, R), RAD_W(B.c1w), RAD_W(B.c1b), gg[L],
-                            RAD_NONE, brows(E.c, R));
-                RAD_ISSUE_N(c, B.op_n2, R, brows(E.c, R), RAD_W(B.n2w), RAD_W(B.n2b), RAD_NONE, st,
-                            brows(E.b, R));
-                RAD_ISSUE_N(c, B.op_c2, R, brows(E.b, R), RAD_W(B.c2w), RAD_W(B.c2b), gg[L],
-                            brows(E.a, R), brows(E.a, R));
-            }
-            if (L < 4) {
-                const Model::VEncLevel& X = m.v_lv[(size_t)L + 1];
-                const int64_t RX = (int64_t)g[3 * (L + 1)] * g[3 * (L + 1) + 1] * g[3 * (L + 1) + 2];
-                const rad_buf y = X.op_sc ? X.in : X.a;
-                RAD_ISSUE_N(c, E.op_dn, RX, brows(E.a, R), RAD_W(E.dnw), RAD_W(E.dnb), gg[L],
-                            RAD_NONE, brows(y, RX));
-            }
-        }
         const int64_t R5 = (int64_t)g[12] * g[13] * g[14];
-        RAD_ISSUE_N(c, m.op_ve_nout, R5, brows(m.v_lv[5].a, R5), RAD_W(m.ve_now), RAD_W(m.ve_nob),
-                    RAD_NONE, st, brows(m.v_lv[5].b, R5));
-        RAD_ISSUE_N(c, m.op_ve_cout, R5, brows(m.v_lv[5].b, R5), RAD_W(m.ve_coutw),
-                    RAD_W(m.ve_coutb), gg[5], RAD_NONE, brows(m.b_eq48, R5));
-        RAD_ISSUE_N(c, m.op_ve_q, R5, brows(m.b_eq48, R5), RAD_W(m.ve_qw), RAD_W(m.ve_qb), gg[5],
-                    RAD_NONE, brows(m.b_eq2, R5));
+        step_venc_volume(c, m, gd, g[0], H, W,
+                         praw2(V->enc_pixels + cc * R0 * 3, RAD_F32, R0, 3), brows(m.b_eq2, R5));
         const int64_t flat = last ? short_last : full;
         RAD_ISSUE_N(c, m.op_ve_fold, flat * ppc,
                     bcol(m.b_eq2, 0, kC, flat * (H / kVaeRatio) * (W / kVaeRatio)),

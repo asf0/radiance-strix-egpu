@@ -12,11 +12,9 @@
 namespace rad {
 
 namespace {
-int64_t ceil_div(int64_t a, int64_t b) { return b > 0 ? (a + b - 1) / b : 0; }
-
 /* Each array starts 8-byte aligned: `ctl`'s counters are read as u64 pairs, and an odd block
  * count or ring depth would misalign the next array. The pool base is RAD_ALIGN_UNIT aligned. */
-int64_t align8(int64_t n) { return (n + 7) & ~(int64_t)7; }
+int64_t align8(int64_t n) { return align_up(n, 8); }
 
 /* The maps' one layout, shared by alloc(), init() and kvstream_map_bytes(). */
 struct MapLayout {
@@ -45,6 +43,10 @@ int64_t kvstream_map_bytes(int64_t blocks, int64_t slots, int64_t layers) {
     return map_layout(blocks, slots, layers).bytes;
 }
 
+KVStreamStore::~KVStreamStore() {
+    if (host_alloc_) release(*host_alloc_);
+}
+
 void KVStreamStore::cap(int32_t group, int64_t tokens) {
     if (group < 0) return;
     if ((size_t)group >= resident_tokens_.size()) resident_tokens_.resize((size_t)group + 1, 0);
@@ -64,7 +66,7 @@ int64_t KVStreamStore::resident_blocks(const KVGroupPlan& p) const {
 
 int64_t KVStreamStore::context_blocks(const KVGroupPlan& p, int64_t max_ctx,
                                       int64_t max_seqs) const {
-    return kv_context_blocks(p.block_size, max_ctx, max_seqs);
+    return kvstream_id_blocks(p.block_size, max_ctx, max_seqs, host_tokens_);
 }
 
 void KVStreamStore::set_map(int32_t group, const Map& m) {
@@ -144,6 +146,7 @@ int KVStreamStore::alloc(const std::vector<KVGroupPlan>& plans, int64_t max_ctx,
         m.slot_block = reinterpret_cast<int32_t*>(at + lay.slot_block);
         m.slot_state = reinterpret_cast<int32_t*>(at + lay.slot_state);
         m.ctl        = reinterpret_cast<int32_t*>(at + lay.ctl);
+        host_alloc_  = &host_alloc;
         set_map(p.index, m);
     }
     return RAD_OK;
@@ -182,6 +185,7 @@ void KVStreamStore::release(MemAllocator& host_alloc) {
         /* Cleared, so a second call is a no-op. */
         m = Map{};
     }
+    host_alloc_ = nullptr;
 }
 
 KVStreamStats KVStreamStore::stats(const std::vector<KVGroupPlan>& plans) const {

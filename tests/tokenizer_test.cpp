@@ -16,6 +16,7 @@
 #include "tokref.h"
 
 #include "rad_internal.h"
+#include "rad_format.h"
 #include "text/tokenizer_bpe.h"
 #include "text/tokenizer_nfc.h"
 #include "text/token_view.h"
@@ -23,7 +24,9 @@
 #include "sample/gbnf.h"
 #include "llama/src/unicode.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <cstdio>
 #include <map>
@@ -595,6 +598,86 @@ TEST(a_text_that_opens_with_bos_gets_no_second_one) {
     CHECK(enc("<|end|>x", true, false) == (std::vector<int32_t>{ 12, 11 }));
 }
 
+/* Newer transformers dumps wrap the post-processor in a Sequence ([ByteLevel, ...,
+ * TemplateProcessing]); the trailing-special-token rule must fire through the wrapper, and it must
+ * record the id the template appends -- an embedding model pools exactly that token, the one
+ * HuggingFace's encode leaves last. */
+TEST(a_sequence_wrapped_template_processor_states_the_appended_token) {
+    static const char* k_seq = R"JSON({
+  "added_tokens": [ {"id": 5, "content": "</turn>", "special": true} ],
+  "pre_tokenizer": { "type": "ByteLevel", "add_prefix_space": true, "use_regex": true },
+  "decoder": { "type": "ByteLevel" },
+  "model": { "type": "BPE",
+    "vocab": {"a": 0, "b": 1, "Ġ": 2, "ab": 3, "Ġa": 4},
+    "merges": ["a b", "Ġ a"] },
+  "post_processor": { "type": "Sequence", "processors": [
+      { "type": "ByteLevel" },
+      { "type": "TemplateProcessing",
+        "single": [ { "Sequence": { "id": "A", "type_id": 0 } },
+                    { "SpecialToken": { "id": "</turn>", "type_id": 0 } } ],
+        "pair":  [ { "Sequence": { "id": "A", "type_id": 0 } },
+                   { "Sequence": { "id": "B", "type_id": 0 } },
+                   { "SpecialToken": { "id": "</turn>", "type_id": 0 } } ] } ] }
+})JSON";
+    VocabBuild vb;
+    REQUIRE(parse_tokenizer_json_buf(k_seq, "test.json", vb, true) >= 0);
+    CHECK(vb.add_eos);
+    CHECK(!vb.add_bos);
+    CHECK_EQ(vb.eos, 5);
+    CHECK_EQ(vb.bos, -1);
+    auto v = load(std::move(vb));
+    REQUIRE(v != nullptr);
+    Tokenizer t;
+    CHECK_OK(t.init(v));
+    std::vector<int32_t> ids;
+    t.encode("a", ids, true, true);
+    REQUIRE(!ids.empty());
+    CHECK_EQ(ids.back(), 5);
+}
+
+/* The post-processor's own token is what HuggingFace's encode appends, so where the config names
+ * a different eos (Qwen3's post-processor ends on <|endoftext|>; tokenizer_config.json names
+ * <|im_end|> as eos_token) the post-processor's id stays. The config supplies the token only where
+ * the post-processor said nothing. */
+TEST(the_post_processor_eos_can_override_the_config_name_for_qwen3_embeddings) {
+    std::string tmpl = radtest::tmpdir() + "/tok_pp_cfg.XXXXXX";
+    REQUIRE(mkdtemp(tmpl.data()) != nullptr);
+    const std::string dir = tmpl;
+    static const char* k_seq = R"JSON({
+  "added_tokens": [ {"id": 5, "content": "<|endoftext|>", "special": true} ],
+  "pre_tokenizer": { "type": "ByteLevel", "add_prefix_space": true, "use_regex": true },
+  "decoder": { "type": "ByteLevel" },
+  "model": { "type": "BPE",
+    "vocab": {"a": 0, "b": 1, "Ġ": 2, "ab": 3, "Ġa": 4, "<|im_end|>": 6},
+    "merges": ["a b", "Ġ a"] },
+  "post_processor": { "type": "Sequence", "processors": [
+      { "type": "ByteLevel" },
+      { "type": "TemplateProcessing",
+        "single": [ { "Sequence": { "id": "A", "type_id": 0 } },
+                    { "SpecialToken": { "id": "<|endoftext|>", "type_id": 0 } } ] } ] }
+})JSON";
+    static const char* k_cfg = R"JSON({"add_bos_token": false, "eos_token": "<|im_end|>"})JSON";
+    auto w = [&](const char* name, const char* body) {
+        FILE* f = std::fopen((dir + "/" + name).c_str(), "wb");
+        REQUIRE(f != nullptr);
+        const bool ok = std::fwrite(body, 1, std::strlen(body), f) == std::strlen(body);
+        std::fclose(f);
+        REQUIRE(ok);
+    };
+    w("tokenizer.json", k_seq);
+    w("tokenizer_config.json", k_cfg);
+    VocabBuild vb;
+    REQUIRE(parse_tokenizer_json((dir + "/tokenizer.json").c_str(), vb) >= 0);
+    CHECK_EQ(vb.eos, 6);
+    CHECK_EQ(vb.eot, 6);
+    CHECK(!vb.add_eos);
+    REQUIRE(parse_tokenizer_json((dir + "/tokenizer.json").c_str(), vb, true) >= 0);
+    CHECK(vb.add_eos);
+    CHECK(!vb.add_bos);
+    CHECK_EQ(vb.eos, 5);   /* <|endoftext|>, not the config's <|im_end|> (id 6) */
+    CHECK_EQ(vb.eot, 6);
+}
+
 /* Special tokens are claimed longest first, not leftmost: "bcde" beats "ab" in "abcde" even
  * though "ab" starts earlier, and "<|im_start|>" is never cut by its prefix "<|im". */
 TEST(special_tokens_are_claimed_by_priority) {
@@ -1049,6 +1132,516 @@ TEST(an_added_whitespace_run_decodes_to_spaces_as_huggingface_does) {
     TokenView tv;
     CHECK_OK(tv.init(v));
     CHECK_EQ(tv.token_piece(3), std::string("  "));
+}
+
+/* ERNIE-5.5's digit-grouping pre-tokenizer translates its three `\G`/`\A`/`\z` Split patterns into
+ * RAD_PRE_DIGITS flags 2..4 while keeping general `\G` refused; roundtrips through
+ * vocab_serialize/vocab_deserialize cleanly. */
+TEST(ernie55_digit_grouping_splits_and_roundtrips_through_vocab_serialize) {
+    /* Arbitrary \G Split patterns outside ERNIE-5.5's known patterns are still refused. */
+    VocabBuild rej;
+    const char* bad_js = R"JSON({
+      "pre_tokenizer": { "type": "Split", "pattern": { "Regex": "\\G\\d{3}" },
+                         "behavior": "Isolated", "invert": false },
+      "model": { "type": "BPE", "vocab": { "0": 0 }, "merges": [] }
+    })JSON";
+    CHECK_EQ(parse_tokenizer_json_buf(bad_js, "bad_g.json", rej), RAD_E_UNSUPPORTED);
+
+    /* Construct a BPE+ByteLevel vocab whose rank-0 cross-boundary merges only fire if a digit
+     * split boundary is missed, while lower-rank merges assemble 1..3-digit tokens. Non-ASCII
+     * Arabic-Indic digits (0xD9 0xA1..0xA4 -> ByteLevel U+00D9 U+00A1..A4) and superscript '²'
+     * (0xC2 0xB2 -> U+00C2 U+00B2) use GPT-2 byte-level token spellings in vocab/merges. */
+    const std::string base_js = R"JSON({
+      "pre_tokenizer": {
+        "type": "Sequence",
+        "pretokenizers": [
+          { "type": "Digits", "individual_digits": false },
+          { "type": "Split", "pattern": { "Regex": "\\p{Nd}{1,510}(?=(?>\\p{Nd}{510})*(?:\\P{Nd}|$))|\\G\\p{Nd}{510}" },
+            "behavior": "Isolated", "invert": false },
+          { "type": "Split", "pattern": { "Regex": "\\A\\p{Nd}{1,2}(?=\\p{Nd}{3}+\\z)" },
+            "behavior": "Isolated", "invert": false },
+          { "type": "Split", "pattern": { "Regex": "\\A\\p{Nd}{3}|\\G\\p{Nd}{3}" },
+            "behavior": "Isolated", "invert": false },
+          { "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false }
+        ]
+      },
+      "decoder": { "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false },
+      "model": { "type": "BPE", "vocab": {
+        "0":0,"1":1,"2":2,"3":3,"4":4,"5":5,"6":6,"7":7,"8":8,"9":9,"a":10,
+        "12":11,"34":12,"23":13,"45":14,"56":15,"67":16,"78":17,"89":18,"90":19,"09":20,
+        "123":21,"234":22,"345":23,"456":24,"567":25,"678":26,"789":27,"11":28,"111":29,
+        "\u00c2":30,"\u00b2":31,"\u00c2\u00b2":32,
+        "\u00d9":33,"\u00a1":34,"\u00a2":35,"\u00a3":36,"\u00a4":37,
+        "\u00d9\u00a1":38,"\u00d9\u00a2":39,"\u00d9\u00a3":40,"\u00d9\u00a4":41,
+        "\u00d9\u00a2\u00d9\u00a3":42,"\u00d9\u00a2\u00d9\u00a3\u00d9\u00a4":43,
+        "\u00c2\u00b21":44
+      }, "merges": [
+        "\u00c2 \u00b2", "\u00d9 \u00a1", "\u00d9 \u00a2", "\u00d9 \u00a3", "\u00d9 \u00a4",
+        "\u00c2\u00b2 1",
+        "1 2", "2 3", "12 3", "23 4", "3 4", "34 5", "4 5", "45 6", "5 6", "56 7", "6 7", "67 8",
+        "7 8", "78 9", "8 9", "9 0", "0 9", "1 1", "11 1",
+        "\u00d9\u00a2 \u00d9\u00a3", "\u00d9\u00a2\u00d9\u00a3 \u00d9\u00a4"
+      ] }
+    })JSON";
+    VocabBuild raw_vb;
+    REQUIRE_EQ(parse_tokenizer_json_buf(base_js.c_str(), "ernie_test.json", raw_vb), RAD_OK);
+    /* Verify the translated step flags in VocabBuild. */
+    REQUIRE_EQ(raw_vb.steps.size(), (size_t)6);
+    CHECK_EQ(raw_vb.steps[0].kind, (uint32_t)RAD_PRE_DIGITS);
+    CHECK_EQ(raw_vb.steps[0].flags, (uint32_t)0);
+    CHECK_EQ(raw_vb.steps[1].kind, (uint32_t)RAD_PRE_DIGITS);
+    CHECK_EQ(raw_vb.steps[1].flags, (uint32_t)2);
+    CHECK_EQ(raw_vb.steps[1].iarg, (int64_t)510);
+    CHECK_EQ(raw_vb.steps[2].kind, (uint32_t)RAD_PRE_DIGITS);
+    CHECK_EQ(raw_vb.steps[2].flags, (uint32_t)3);
+    CHECK_EQ(raw_vb.steps[2].iarg, (int64_t)3);
+    CHECK_EQ(raw_vb.steps[3].kind, (uint32_t)RAD_PRE_DIGITS);
+    CHECK_EQ(raw_vb.steps[3].flags, (uint32_t)4);
+    CHECK_EQ(raw_vb.steps[3].iarg, (int64_t)3);
+
+    /* Roundtrip VocabBuild through vocab_serialize / vocab_deserialize before running tests. */
+    struct MemSink : StringSink {
+        std::string blob{ '\0' };
+        rad_stroff intern(std::string_view s) override {
+            if (s.empty()) return 0;
+            const rad_stroff at = blob.size();
+            blob.append(s);
+            blob.push_back('\0');
+            return at;
+        }
+    };
+    MemSink sink1, sink2;
+    std::vector<uint8_t> sec;
+    const uint64_t str_off = sizeof(RadFileHeader);
+    REQUIRE_EQ(vocab_serialize(raw_vb, sink1, 0, sec), RAD_OK);
+    const uint64_t sec_off = (str_off + sink1.blob.size() + 7) & ~(uint64_t)7;
+    sec.clear();
+    REQUIRE_EQ(vocab_serialize(raw_vb, sink2, sec_off, sec), RAD_OK);
+    std::vector<uint8_t> file(sec_off + sec.size(), 0);
+    auto* fh = reinterpret_cast<RadFileHeader*>(file.data());
+    fh->magic = RAD_MAGIC;
+    fh->version = RAD_FORMAT_VER;
+    fh->str_off = str_off;
+    fh->str_bytes = sink2.blob.size();
+    fh->vocab_off = sec_off;
+    fh->vocab_bytes = sec.size();
+    std::memcpy(file.data() + str_off, sink2.blob.data(), sink2.blob.size());
+    std::memcpy(file.data() + sec_off, sec.data(), sec.size());
+    VocabBuild rt_vb;
+    REQUIRE_EQ(vocab_deserialize(file.data(), file.size(),
+                                 reinterpret_cast<const RadVocabHeader*>(file.data() + sec_off),
+                                 rt_vb),
+               RAD_OK);
+
+    auto v = load(std::move(rt_vb));
+    REQUIRE(v != nullptr);
+    Tokenizer t;
+    CHECK_OK(t.init(v));
+    t.set_segment_cache(false);
+
+    auto enc = [&](const std::string& s) {
+        std::vector<int32_t> ids;
+        CHECK_OK(t.encode(s, ids, false, false));
+        std::vector<std::string> pieces;
+        for (int32_t id : ids) pieces.push_back(t.piece(id, false));
+        return pieces;
+    };
+    CHECK(enc("7") == std::vector<std::string>({ "7" }));
+    CHECK(enc("12") == std::vector<std::string>({ "12" }));
+    CHECK(enc("123") == std::vector<std::string>({ "123" }));
+    CHECK(enc("1234") == std::vector<std::string>({ "1", "234" }));
+    CHECK(enc("12345") == std::vector<std::string>({ "12", "345" }));
+    CHECK(enc("123456") == std::vector<std::string>({ "123", "456" }));
+    CHECK(enc("1234567") == std::vector<std::string>({ "1", "234", "567" }));
+    CHECK(enc("12345678") == std::vector<std::string>({ "12", "345", "678" }));
+    CHECK(enc("123456789") == std::vector<std::string>({ "123", "456", "789" }));
+    /* Non-Nd number '²' (gc No) stays separate from \p{Nd} digits. */
+    CHECK(enc("\xc2\xb2" "1234a") == std::vector<std::string>({ "\xc2\xb2", "1", "234", "a" }));
+    /* Non-ASCII \p{Nd} Arabic-Indic digits ١٢٣٤ (U+0661..0664) split as ["١", "٢٣٤"]. */
+    CHECK(enc("\xd9\xa1\xd9\xa2\xd9\xa3\xd9\xa4") ==
+          std::vector<std::string>({ "\xd9\xa1", "\xd9\xa2\xd9\xa3\xd9\xa4" }));
+
+    /* > 510 digits: 511 digits = "9" + 510 * '1' -> "9" + 170 * "111". */
+    std::string d511 = "9" + std::string(510, '1');
+    std::vector<std::string> exp511 = { "9" };
+    for (int i = 0; i < 170; ++i) exp511.push_back("111");
+    CHECK(enc(d511) == exp511);
+
+    /* Directly exercise RAD_PRE_DIGITS flags=2 alone with a smaller chunk size (group=4) to ensure
+     * 510-style grouping splits inside long digit runs regardless of step 3..4. */
+    VocabBuild vb_grp4;
+    vb_grp4.kind = RAD_TOK_BPE;
+    vb_grp4.tokens = { "0", "1", "2", "3", "4", "01", "12", "23", "34" };
+    vb_grp4.merges = { { 0, 1 }, { 1, 2 }, { 2, 3 }, { 3, 4 } };
+    VocabStep g4; g4.kind = RAD_PRE_DIGITS; g4.flags = 2; g4.iarg = 4;
+    vb_grp4.steps.push_back(g4);
+    auto vg4 = load(std::move(vb_grp4));
+    REQUIRE(vg4 != nullptr);
+    Tokenizer tg4;
+    CHECK_OK(tg4.init(vg4));
+    std::vector<int32_t> g4_ids;
+    /* "01234": remainder 1 ("0") + chunk 4 ("1234"), so "0 1" cannot merge -> [0, 6 ("12"), 8 ("34")]. */
+    CHECK_OK(tg4.encode("01234", g4_ids, false, false));
+    CHECK(g4_ids == std::vector<int32_t>({ 0, 6, 8 }));
+}
+
+TEST(detokenize_preserved_controls_and_unclosed_reasoning_stop_deferral) {
+    /* Preserved control tokens render even when render_special is false, while other controls stay
+     * suppressed. */
+    VocabBuild vb;
+    vb.kind = RAD_TOK_BPE;
+    vb.tokens = { "hi", "<|im_start|>", "<|im_end|>", "a ", "Q:", " b", "</think>", " tail" };
+    vb.types = { RAD_TT_NORMAL, RAD_TT_CONTROL, RAD_TT_CONTROL, RAD_TT_NORMAL,
+                 RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_NORMAL };
+    auto v = load(std::move(vb));
+    REQUIRE(v != nullptr);
+
+    {
+        Detokenizer d(v, {}, /*render_special=*/false, /*preserved=*/{ "<|im_start|>" });
+        CHECK_EQ(d.push(1), std::string("<|im_start|>"));
+        CHECK_EQ(d.push(0), std::string("hi"));
+        CHECK_EQ(d.push(2), std::string(""));
+        CHECK_EQ(d.flush(), std::string(""));
+    }
+
+    /* Stop string "Q:" inside unclosed reasoning never fires; flush emits everything. */
+    {
+        Detokenizer d(v, { "Q:" });
+        d.defer_stops_until("</think>");
+        std::string out;
+        for (int32_t id : { 3, 4, 5 }) out += d.push(id);
+        CHECK(!d.stopped());
+        out += d.flush();
+        CHECK(!d.stopped());
+        CHECK_EQ(out, std::string("a Q: b"));
+    }
+
+    /* Stop string "Q:" immediately after "</think>" fires right after "</think>". */
+    {
+        Detokenizer d(v, { "Q:" });
+        d.defer_stops_until("</think>");
+        std::string out;
+        for (int32_t id : { 3, 4, 5, 6, 4, 7 }) {
+            out += d.push(id);
+            if (d.stopped()) break;
+        }
+        CHECK(d.stopped());
+        out += d.flush();
+        CHECK_EQ(out, std::string("a Q: b</think>"));
+    }
+}
+
+TEST(vocab_load_refuses_invalid_digits_step_and_textless_vocab_loads) {
+    for (const auto& bad : { std::pair<uint32_t, int64_t>{ 5, 3 },
+                             std::pair<uint32_t, int64_t>{ 2, 0 },
+                             std::pair<uint32_t, int64_t>{ 3, -1 } }) {
+        VocabBuild vb;
+        vb.kind = RAD_TOK_BPE;
+        vb.tokens = { "0", "1" };
+        VocabStep st;
+        st.kind = RAD_PRE_DIGITS;
+        st.flags = bad.first;
+        st.iarg = bad.second;
+        vb.steps.push_back(st);
+        Vocab v;
+        CHECK_EQ(v.load(std::move(vb)), RAD_E_UNSUPPORTED);
+    }
+
+    VocabBuild tl;
+    vocab_textless(tl);
+    auto v = load(std::move(tl));
+    REQUIRE(v != nullptr);
+    Tokenizer tok;
+    CHECK_OK(tok.init(v));
+    CHECK(meta_textless("none"));
+    CHECK(!meta_textless("text"));
+    CHECK(!meta_textless(nullptr));
+}
+
+/* ================================================================== the digit-groups3 step */
+
+/* Raon-1's pre-tokenizer pattern, byte for byte as its tokenizer.json spells it (the CJK
+ * ranges are literal characters once the JSON is decoded), and the split its step runs: the
+ * pattern without the digit alternative. */
+constexpr std::string_view kRaonPrePattern =
+    " ?[一-龥぀-ゟ゠-ヿ]+| ?(?:(?:(?![一-龥぀-ゟ゠-ヿ])\\p{L})\\p{M}*)+(?: (?:(?:(?![一-龥぀-ゟ゠-ヿ])\\p{L})\\p{M}*)+)*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+constexpr std::string_view kRaonPrePatternSplit =
+    " ?[一-龥぀-ゟ゠-ヿ]+| ?(?:(?:(?![一-龥぀-ゟ゠-ヿ])\\p{L})\\p{M}*)+(?: (?:(?:(?![一-龥぀-ゟ゠-ヿ])\\p{L})\\p{M}*)+)*| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
+/* tiktoken's llama-3 regex, verbatim, unstripped: its digit alternative carries the lookahead
+ * HF's converter strips to the plain \p{N}{1,3} (k_llama3). */
+constexpr std::string_view kLlama3Unstripped =
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+constexpr std::string_view kLlama3UnstrippedSplit =
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
+/* The other spellings of the digit-groups3 rule, as one alternative of the GPT-2 pattern: the
+ * negative form and the GLM-family \D-anchored variant. Both lookarounds are wider than one
+ * codepoint, so a pattern carrying one is refused as a plain Split. */
+constexpr std::string_view kGpt2NegativeDigits =
+    "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+|(?!(?:[0-9]{3})+(?![0-9]))[0-9]+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)";
+constexpr std::string_view kGlmAnchoredDigits =
+    "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+|(?=(?:\\d{3})*\\D)\\d+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)";
+
+/* Escape a pattern for a JSON string: a pre-tokenizer pattern carries backslashes and no
+ * control characters or quotes, so only the backslash doubles. */
+std::string json_escape(const std::string& s) {
+    std::string o;
+    for (char c : s) {
+        if (c == '\\' || c == '"') o += '\\';
+        o += c;
+    }
+    return o;
+}
+
+/* A tokenizer.json whose Split carries `pattern`: an NFC normalizer, the Split and a ByteLevel
+ * pre-tokenizer, a ByteLevel decoder, a two-token BPE -- the shape Raon-1's file has. */
+std::string split_pre_json(const std::string& pattern) {
+    return std::string(R"({"version":"1.0","normalizer":{"type":"NFC"},"pre_tokenizer":{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":")"
+        + json_escape(pattern)
+        + R"("},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}]},"decoder":{"type":"ByteLevel"},"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]}})"
+    );
+}
+
+/* The digit-groups3 step, as rad-convert emits it: the Split without its digit alternative. */
+VocabStep digit_groups3_step(const std::string& pattern = std::string(kRaonPrePatternSplit)) {
+    VocabStep s;
+    s.kind = RAD_PRE_DIGIT_GROUPS3;
+    s.arg0 = pattern;
+    return s;
+}
+
+/* A Split that carries the digit-groups3 alternative by shape parses to the step, and the step
+ * carries the remaining alternatives: the Raon pattern takes it, and so does the same rule in a
+ * pattern that is not Raon's. */
+TEST(a_split_with_the_digit_groups3_alternative_parses_to_the_step) {
+    {
+        VocabBuild vb;
+        CHECK_EQ(parse_tokenizer_json_buf(split_pre_json(std::string(kRaonPrePattern)),
+                                          "test.json", vb),
+                 RAD_OK);
+        CHECK_EQ(vb.steps.size(), (size_t)4);
+        CHECK_EQ(vb.steps[0].kind, (uint32_t)RAD_NORM_NFC);
+        CHECK_EQ(vb.steps[1].kind, (uint32_t)RAD_PRE_DIGIT_GROUPS3);
+        CHECK(vb.steps[1].arg0 == kRaonPrePatternSplit);
+        CHECK_EQ(vb.steps[1].flags, (uint32_t)0);
+        CHECK_EQ(vb.steps[1].iarg, (int64_t)0);
+        CHECK_EQ(vb.steps[2].kind, (uint32_t)RAD_PRE_BYTELEVEL);
+        CHECK_EQ(vb.steps[3].kind, (uint32_t)RAD_DEC_BYTELEVEL);
+    }
+    {   /* The same rule in another pattern: tiktoken's llama-3 regex, unstripped. */
+        VocabBuild vb;
+        CHECK_EQ(parse_tokenizer_json_buf(split_pre_json(std::string(kLlama3Unstripped)),
+                                          "test.json", vb),
+                 RAD_OK);
+        CHECK_EQ(vb.steps[1].kind, (uint32_t)RAD_PRE_DIGIT_GROUPS3);
+        CHECK(vb.steps[1].arg0 == kLlama3UnstrippedSplit);
+    }
+    {   /* The GPT-2-family negative spelling of the rule: not the accepted shape, so the
+         * pattern keeps the plain Split and the compiler's refusal, rather than an
+         * approximation. */
+        VocabBuild vb;
+        CHECK_EQ(parse_tokenizer_json_buf(split_pre_json(std::string(kGpt2NegativeDigits)), "test.json", vb),
+                 RAD_E_UNSUPPORTED);
+    }
+    {   /* ... and the GLM-family \D-anchored variant, refused the same way. */
+        VocabBuild vb;
+        CHECK_EQ(parse_tokenizer_json_buf(split_pre_json(std::string(kGlmAnchoredDigits)), "test.json", vb),
+                 RAD_E_UNSUPPORTED);
+    }
+    {   /* The stripped rule, plain \p{N}{1,3}: a different shape, an ordinary pattern and an
+         * ordinary Split, as before. */
+        VocabBuild vb;
+        CHECK_EQ(parse_tokenizer_json_buf(split_pre_json(k_llama3), "test.json", vb), RAD_OK);
+        CHECK_EQ(vb.steps[1].kind, (uint32_t)RAD_PRE_SPLIT);
+        CHECK(vb.steps[1].arg0 == k_llama3);
+    }
+    {   /* The Raon pattern as an ordinary Split step: refused at load, the wide lookahead
+         * outside the dialect. */
+        VocabBuild vb = trained();
+        vb.steps = { split_step(std::string(kRaonPrePattern).c_str()), bytelevel_step() };
+        auto v = load(std::move(vb));
+        CHECK(v == nullptr);
+    }
+    {   /* A loaded .rad whose step's arg0 still carries the full pattern (as a pre-rework
+         * container wrote it) does not load: the digit alternative's lookahead is what the
+         * step's split must not carry. */
+        VocabBuild vb = trained();
+        vb.steps = { digit_groups3_step(std::string(kRaonPrePattern)), bytelevel_step() };
+        auto v = load(std::move(vb));
+        CHECK(v == nullptr);
+    }
+}
+
+/* Raon's digit runs through the step: a run of N digits takes a first group of N mod 3 (3 when
+ * divisible), then groups of three -- the runs grouped from the right, what the digit
+ * alternative says under leftmost-first. A whole pre-token in the vocab is emitted whole
+ * (ignore_merges), so the grouping shows in the ids: a flat or wrong cut would fall back to
+ * the single digits. */
+TEST(raon_digit_runs_are_grouped_in_threes_from_the_right) {
+    VocabBuild vb;
+    vb.kind = RAD_TOK_BPE;
+    vb.ignore_merges = true;
+    const char* toks[] = { "1", "2", "3", "4", "5", "6", "7",
+                           "12", "123", "234", "345", "456", "567" };
+    for (const char* t : toks) vb.tokens.push_back(t);
+    vb.types.assign(vb.tokens.size(), (uint8_t)RAD_TT_NORMAL);
+    vb.steps = { digit_groups3_step() };
+    auto v = load(std::move(vb));
+    REQUIRE(v != nullptr);
+    Tokenizer t;
+    CHECK_OK(t.init(v));
+    CHECK(encode_new(t, "1234567") == (std::vector<int32_t>{ 0, 9, 12 }));   /* 1|234|567 */
+    CHECK(encode_new(t, "12345")   == (std::vector<int32_t>{ 7, 10 }));      /* 12|345  */
+    CHECK(encode_new(t, "123456")  == (std::vector<int32_t>{ 8, 11 }));      /* 123|456 */
+    CHECK(encode_new(t, "1234")    == (std::vector<int32_t>{ 0, 9 }));       /* 1|234   */
+    CHECK(encode_new(t, "7")       == (std::vector<int32_t>{ 6 }));          /* 7       */
+}
+
+/* The rule in a pattern that is not Raon's: tiktoken's llama-3 regex, unstripped. The step
+ * runs the remaining alternatives as an ordinary split, and a digit run tokenizes the way the
+ * Raon step tokenizes it: the same ids, run for run. */
+TEST(the_digit_groups3_rule_runs_in_a_pattern_that_is_not_raons) {
+    /* REQUIRE's bare return would clash with a lambda that returns a value, so the lambda
+     * reports and returns null, and the case checks. */
+    auto vocab = [](const std::string& split_pat) -> std::shared_ptr<const Vocab> {
+        VocabBuild vb;
+        vb.kind = RAD_TOK_BPE;
+        vb.ignore_merges = true;
+        const char* toks[] = { "1", "2", "3", "4", "5", "6", "7",
+                               "12", "123", "234", "345", "456", "567" };
+        for (const char* t : toks) vb.tokens.push_back(t);
+        vb.types.assign(vb.tokens.size(), (uint8_t)RAD_TT_NORMAL);
+        vb.steps = { digit_groups3_step(split_pat) };
+        auto v = load(std::move(vb));
+        if (!v) { ::radtest::fail(__FILE__, __LINE__, "the digit-groups3 vocab does not load"); return nullptr; }
+        return v;
+    };
+    auto vr = vocab(std::string(kRaonPrePatternSplit));
+    auto vl = vocab(std::string(kLlama3UnstrippedSplit));
+    REQUIRE(vr != nullptr && vl != nullptr);
+    Tokenizer tr, tl;
+    CHECK_OK(tr.init(vr));
+    CHECK_OK(tl.init(vl));
+    /* Every remainder of N mod 3 and both run lengths: the two splits agree, run for run. */
+    for (const char* run : { "1234567", "12345", "123456", "1234", "4567", "234567", "7" })
+        CHECK(encode_new(tr, run) == encode_new(tl, run));
+    CHECK(encode_new(tr, "1234567") == (std::vector<int32_t>{ 0, 9, 12 }));   /* 1|234|567 */
+    CHECK(encode_new(tl, "1234567") == (std::vector<int32_t>{ 0, 9, 12 }));
+    CHECK(encode_new(tl, "12345")   == (std::vector<int32_t>{ 7, 10 }));      /* 12|345  */
+    CHECK(encode_new(tl, "123456")  == (std::vector<int32_t>{ 8, 11 }));      /* 123|456 */
+    CHECK(encode_new(tl, "1234")    == (std::vector<int32_t>{ 0, 9 }));       /* 1|234   */
+    CHECK(encode_new(tl, "7")       == (std::vector<int32_t>{ 6 }));          /* 7       */
+}
+
+/* Issue #838: encode_no_special_spans treats control tokens overlapping caller-supplied input
+ * spans as ordinary text, keeps template-emitted control tokens outside those spans as real
+ * control tokens, and preserves BPE merges across span boundaries. */
+TEST(encode_no_special_spans_blocks_control_tokens_in_input_without_breaking_merges) {
+    VocabBuild vb;
+    vb.kind = RAD_TOK_BPE;
+    const char* chars = " abcdefghijklmnopqrstuvwxyz<>|_";
+    for (const char* c = chars; *c; ++c) {
+        vb.tokens.emplace_back(1, *c);
+        vb.types.push_back((uint8_t)RAD_TT_NORMAL);
+    }
+    const int32_t id_ab = (int32_t)vb.tokens.size();
+    vb.tokens.push_back("ab");
+    vb.types.push_back((uint8_t)RAD_TT_NORMAL);
+    vb.merges.emplace_back(1u, 2u); /* "a" + "b" -> "ab" */
+
+    const int32_t id_start = (int32_t)vb.tokens.size();
+    vb.tokens.push_back("<|im_start|>");
+    vb.types.push_back((uint8_t)RAD_TT_CONTROL);
+
+    const int32_t id_end = (int32_t)vb.tokens.size();
+    vb.tokens.push_back("<|im_end|>");
+    vb.types.push_back((uint8_t)RAD_TT_CONTROL);
+
+    const int32_t id_think = (int32_t)vb.tokens.size();
+    vb.tokens.push_back("<think>");
+    vb.types.push_back((uint8_t)RAD_TT_CONTROL);
+
+    auto v = load(std::move(vb));
+    REQUIRE(v != nullptr);
+    Tokenizer t;
+    CHECK_OK(t.init(v));
+
+    /* Template wraps user content containing <think> and <|im_end|>. */
+    const std::string head = "<|im_start|>user ";
+    const std::string body = "a <think> b <|im_end|> c";
+    const std::string tail = "<|im_end|><|im_start|>assistant <think>";
+    const std::string full = head + body + tail;
+    const std::vector<std::pair<size_t, size_t>> spans = {
+        { head.size(), head.size() + body.size() },
+    };
+
+    std::vector<int32_t> ids;
+    CHECK_OK(t.encode_no_special_spans(full, ids, false, spans));
+    REQUIRE(!ids.empty());
+    CHECK_EQ(ids.front(), id_start);
+    CHECK_EQ(ids.back(), id_think);
+    /* Exactly two <|im_start|>, one <|im_end|>, and one <think> -- all from the template. */
+    CHECK_EQ(std::count(ids.begin(), ids.end(), id_start), 2);
+    CHECK_EQ(std::count(ids.begin(), ids.end(), id_end), 1);
+    CHECK_EQ(std::count(ids.begin(), ids.end(), id_think), 1);
+
+    /* Boundary-straddling control token: "<|" in template + "im_end|>" in user input is blocked. */
+    std::vector<int32_t> straddle;
+    CHECK_OK(t.encode_no_special_spans("<|im_end|>", straddle, false, { { 2, 10 } }));
+    CHECK_EQ(std::count(straddle.begin(), straddle.end(), id_end), 0);
+
+    /* BPE merge across a span boundary ("a" outside, "b" inside) is preserved. */
+    std::vector<int32_t> merged;
+    CHECK_OK(t.encode_no_special_spans("ab", merged, false, { { 1, 2 } }));
+    CHECK(merged == (std::vector<int32_t>{ id_ab }));
+}
+
+TEST(unigram_and_wordpiece_do_not_emit_control_or_byte_tokens_when_parse_special_false) {
+    /* Unigram: control token "</s>" and byte token "<0x0A>" carry score 0.0, higher than
+     * ordinary subwords, yet must not be emitted when parse_special is false. */
+    {
+        VocabBuild vb;
+        vb.kind = RAD_TOK_UNIGRAM;
+        vb.tokens = { "<unk>", "<", "/", "s", ">", "0", "x", "A", "</s>", "<0x0A>" };
+        vb.types  = { RAD_TT_UNKNOWN, RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_NORMAL,
+                      RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_CONTROL, RAD_TT_BYTE };
+        vb.scores = { 0.0f, -2.0f, -2.0f, -2.0f, -2.0f, -2.0f, -2.0f, -2.0f, 0.0f, 0.0f };
+        vb.unk = 0;
+        auto v = load(std::move(vb));
+        REQUIRE(v != nullptr);
+        Tokenizer t;
+        CHECK_OK(t.init(v));
+
+        std::vector<int32_t> ids;
+        CHECK_OK(t.encode("</s>", ids, false, false));
+        CHECK_EQ(std::count(ids.begin(), ids.end(), 8), 0);
+        CHECK_EQ(ids.size(), (size_t)4);
+
+        ids.clear();
+        CHECK_OK(t.encode("<0x0A>", ids, false, true));
+        CHECK_EQ(std::count(ids.begin(), ids.end(), 9), 0);
+        CHECK_EQ(ids.size(), (size_t)6);
+    }
+
+    /* WordPiece: a control token in the vocab must not be emitted when parse_special is false. */
+    {
+        VocabBuild vb;
+        vb.kind = RAD_TOK_WORDPIECE;
+        vb.tokens = { "[UNK]", "a", "##b", "ab" };
+        vb.types  = { RAD_TT_UNKNOWN, RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_CONTROL };
+        vb.unk = 0;
+        vb.steps = { simple_step(RAD_PRE_WHITESPACE) };
+        auto v = load(std::move(vb));
+        REQUIRE(v != nullptr);
+        Tokenizer t;
+        CHECK_OK(t.init(v));
+
+        std::vector<int32_t> ids;
+        CHECK_OK(t.encode("ab", ids, false, false));
+        CHECK_EQ(std::count(ids.begin(), ids.end(), 3), 0);
+        CHECK(ids == (std::vector<int32_t>{ 1, 2 }));
+    }
 }
 
 RAD_TEST_MAIN()

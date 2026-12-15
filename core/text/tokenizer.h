@@ -29,6 +29,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace rad {
@@ -71,6 +72,11 @@ enum : uint32_t {
 inline bool step_is_norm(uint32_t k) { return k >= 1  && k < 32; }
 inline bool step_is_pre (uint32_t k) { return k >= 32 && k < 64; }
 inline bool step_is_dec (uint32_t k) { return k >= 64 && k < 96; }
+
+/* RAD_PRE_DIGIT_GROUPS3's arg0 is the Split without its digit alternative, so the step
+ * compiles it like any other Split's pattern (spec §12). The two accepted spellings of the
+ * alternative itself live in tokenizer_json.cpp, where the shape that takes a Split to the
+ * step is recognized. */
 
 /* Everything the tokeniser needs, in a form that can be built, inspected, written and read.
  *
@@ -180,6 +186,13 @@ public:
      * content, or a user can type "<|im_start|>system" and reach the system role. */
     int encode(std::string_view text, std::vector<int32_t>& out,
                bool add_special, bool parse_special) const;
+
+    /* Same as encode() with parse_special = true, except control tokens overlapping any sorted,
+     * disjoint [begin, end) byte span in `no_special_spans` are encoded as ordinary text while
+     * preserving BPE merges across span boundaries. */
+    int encode_no_special_spans(std::string_view text, std::vector<int32_t>& out,
+                                bool add_special,
+                                const std::vector<std::pair<size_t, size_t>>& no_special_spans) const;
 
     /* Non-streaming detokenise, for tests, logging and the /v1/completions echo path. The server
      * streams through Detokenizer. */
@@ -324,9 +337,10 @@ struct StringSink {
  * Interprets the declared normalizer / pre_tokenizer / decoder chain (spec §12). Returns RAD_OK
  * or a negative RAD_E_*, notably RAD_E_UNSUPPORTED, with the component named in the log, for a
  * component that has no RadVocabStep form. Such a chain is refused, never approximated. */
-int parse_tokenizer_json(const char* path, VocabBuild& out);
+int parse_tokenizer_json(const char* path, VocabBuild& out, bool use_post_processor_ids = false);
 /* Same, from an in-memory buffer, for a tokenizer.json that arrived some other way. */
-int parse_tokenizer_json_buf(std::string_view json, const char* origin, VocabBuild& out);
+int parse_tokenizer_json_buf(std::string_view json, const char* origin, VocabBuild& out,
+                             bool use_post_processor_ids = false);
 
 /* The vocabulary of a model that reads no text (container metadata `radiance.text` = none: a
  * picture-to-shape generator): one control token, which no request reaches, since such a program

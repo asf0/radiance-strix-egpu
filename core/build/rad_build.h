@@ -109,6 +109,8 @@ public:
 
     /* The C surface, one method per rad_builder.h entry point. */
     rad_weight  decl_weight  (const char* name, const RadWeightDecl* d);
+    rad_weight  weight_alias (rad_weight base, const char* name, const RadWeightDecl* d,
+                              int64_t row_off);
     int         weight_encoding(const char* source, RadEncoding* out, int64_t* shape,
                                 uint32_t* rank);
     rad_buf     decl_buffer  (const char* name, const RadBufDecl* d);
@@ -117,7 +119,7 @@ public:
     int64_t     kv_layer_bytes(rad_kvgroup g);
     int         bind_layer_kv(int layer, rad_kvgroup g);
     rad_op      decl_op      (const char* op, const RadParam* p, int n_p,
-                              const rad_weight* w, int n_w);
+                              const rad_weight* w, int n_w, bool optional = false);
     int         op_resolved  (rad_op h) const;
     int         op_declared  (const char* op) const;
     int         decl_name_map(const RadNameMap* m);
@@ -137,9 +139,11 @@ public:
     int         route_table(rad_buf table);
     int         declare_encoder(const RadEncoderDecl* d);
     int         declare_generator(const RadGeneratorDecl* d);
+    int         declare_restoration(const RadRestorationDecl* d);
     int         declare_audio_generator(const RadAudioGenDecl* d);
     int         declare_video_generator(const RadVideoGenDecl* d);
     int         declare_shape_generator(const RadShapeGenDecl* d);
+    int         declare_image_filter(const RadImageFilterDecl* d);
     void        note_v       (const char* f, va_list ap);
 
     /* An op's buffer operands (rad_op_reads/rad_op_writes in rad_builder.h), which give the
@@ -159,9 +163,15 @@ public:
     int weight_shard_span(rad_weight w, int64_t lo, int64_t hi);
     int weight_shard_span_parts(rad_weight w, const int64_t* lo, const int64_t* hi,
                                 const int64_t* total, int n);
+    int weight_row_order(rad_weight w, const int32_t* order, int64_t n);
+    int expert_profile(int layer, float* share, int64_t n) const;
+    /* --expert-profile's entries (layer, model-wide expert, share), which rad_expert_profile hands
+     * the plugin. Set before the plugin declares; the caller keeps them alive. Null: none. */
+    void set_expert_profile(const RadFileProfile* p, int64_t n) { profile_ = p; n_profile_ = n; }
     int kv_group_zero(rad_kvgroup g);
     int kv_group_dense_read(rad_kvgroup g);
     int kv_group_replicated(rad_kvgroup g);
+    int kv_group_head_span(rad_kvgroup g, int64_t head_off, int64_t n_head_all);
 
     /* Finalise: weight first/last use, KV group geometry, buffer liveness and packing. Returns
      * RAD_OK, or the first structural error class. Resolution misses are not errors here: an
@@ -206,6 +216,11 @@ private:
      * `return err(...)` and yield a null handle. */
     uint32_t err(int code, const char* f, ...) __attribute__((format(printf, 3, 4)));
     std::string scoped(const char* name) const;
+    int  check_program_kind(const char* fn, const char* nm, int self, bool dup_ok = false);
+    bool check_buf(const char* fn, const char* nm, rad_buf h, const char* what,
+                   uint32_t dtype, int64_t min_numel);
+    bool check_descending_01(const char* fn, const char* nm, const double* vals, int n,
+                             const char* what);
 
     void resolve_bands(OpInfo& oi);
     void record_tune_request(const Resolved& r);
@@ -264,6 +279,8 @@ private:
     /* The model's answers, cached per source: a routed model declares each expert's codes and
      * scales as two weights over one source, and a checkpoint lookup walks the name map. */
     WeightSourceFn sources_;
+    const RadFileProfile* profile_ = nullptr;
+    int64_t n_profile_ = 0;
     std::unordered_map<std::string, std::pair<int, WeightSource>> source_cache_;
     int lookup_source(const std::string& name, WeightSource* out);
 
