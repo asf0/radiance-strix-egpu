@@ -1737,7 +1737,10 @@ int Ctx::run_step(const RadBatch* b) {
     if (lane1_pending_ || lane1_used_ || (lane1_ && step_status_ < 0)) {
         const int lj = lane_join(1, 0);   /* no-op when lane 1 is unbuilt */
         if (lj < 0 && step_status_ >= 0) step_status_ = lj;
-        const int aj = lane_join(2, 0);   /* local: the aux lane likewise */
+    }
+    /* Local: the aux lane on its own condition -- a step may use lane 2 and never lane 1. */
+    if (aux_pending_ || (aux_stream_ && step_status_ < 0)) {
+        const int aj = lane_join(2, 0);
         if (aj < 0 && step_status_ >= 0) step_status_ = aj;
     }
     /* After the join, so the compute stream is behind every reader of staged weights; regardless
