@@ -802,6 +802,12 @@ struct MoeQ {
      * the aux card's `moe`. Declare the partner after this instance, then declare_split_combine. */
     bool   aux_part = false;
     const MoeQ* rpart = nullptr;
+    /* Local (aux split, partner): the routing table (the aux instance's Wire::ecnt, pitch
+     * `ecnt_table_pitch`) whose layer row takes this instance's counts at [expert_base,
+     * expert_base + n_expert) after its scatter, so the one report the aux instance makes
+     * (route_report) covers both instances' slots: heat, --expert-stats and the file stager. */
+    rad_buf ecnt_table = 0;
+    int64_t ecnt_table_pitch = 0;
     rad_op op_aux_add = 0;
     /* Whether a pass of `rows` takes the lane-1 copy of the aux output (Wire::moe_d): split, a
      * device copy declared, and wide enough that a DMA beats reading the rows over the link in
@@ -2760,6 +2766,16 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
             RAD_ISSUE_N(c_, op_scatter, rows, brow_slice(w.ids, r0, rows, k),
                         brows(srt, rows * k), brows(eof, ne + 1), ecnt);
     }
+    /* Local (aux split, partner): this pass's counts into the routing table's row at this
+     * instance's slots, on lane 0 (the scatter's stream, and the stream the report's flush and
+     * the file stager's trigger read it on), ahead of this instance's expert ops. */
+    if (aux_part && ecnt_table && w.ecnt_pitch > 0 &&
+        c.expert_base + c.n_expert <= ecnt_table_pitch)
+        (void)rad_memcpy_async((int32_t*)rad_buf_ptr(c_, ecnt_table) +
+                                   (int64_t)layer * ecnt_table_pitch + c.expert_base,
+                               (const int32_t*)rad_buf_ptr(c_, w.ecnt) +
+                                   (int64_t)layer * w.ecnt_pitch,
+                               c.n_expert * (int64_t)sizeof(int32_t), rad_stream(c_));
 
     /* The rotated quantisation of the input, when the experts are rotated and the caller did not
      * write it. Unrotated, the GEMM reads `h`'s pair. */
@@ -3163,6 +3179,8 @@ inline void MoeQ::route_report(RadCtx* c_) const {
     r.expert_offset = (const int32_t*)rad_buf_ptr(c_, w.eoff);
     r.top_k         = c.top_k;
     r.n_expert      = c.n_expert;
+    /* Local (aux split): the partner wrote its counts into this row after ours (ecnt_table). */
+    if (rpart && rpart->ecnt_table == w.ecnt) r.n_expert += rpart->c.n_expert;
     rad_route_report(c_, layer, &r);
 }
 

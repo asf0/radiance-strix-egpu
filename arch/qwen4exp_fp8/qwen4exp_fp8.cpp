@@ -1774,6 +1774,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             lay.mlp_r.ar_out_take = lay.mlp.ar_out_take;
             lay.mlp_r.hr_in = lay.mlp.hr_in;
             lay.mlp_r.aux_part = true;
+            /* Its counts land in the routing table's row too, at its slots (MoeQ::ecnt_table). */
+            lay.mlp_r.ecnt_table = m.b_ecnt;
+            lay.mlp_r.ecnt_table_pitch = m.moecfg.n_expert_all;
             mr.cfg.ext_router  = 1;   /* routed by lay.mlp (Wire::ids, Wire::ew) */
             RAD_ARCH_TRY(lay.mlp_r.declare(b, nm, g, (int)l, wr, mr, false, false, kArNone,
                                            lay.hc_ffn.op_ar_write != 0));
