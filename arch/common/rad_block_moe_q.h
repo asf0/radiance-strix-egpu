@@ -1720,6 +1720,13 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         return rad_weight_shard_span(b, h, qlo[q] / unit, qhi[q] / unit);
     };
     const bool rot = c.expert_rot != 0;
+    /* Local (aux device): plain bf16 / GGUF-block experts read the trunk's activation `w.h.x`,
+     * which lives in the rank's VRAM, and their GEMMs are declared outside the aux window. */
+    if (aux && act_bf16()) {
+        fprintf(stderr, "radiance: layer %d: routed experts on the aux device need quantised "
+                        "experts; plain bf16 and GGUF-block experts read the rank's VRAM\n", l);
+        return RAD_E_UNSUPPORTED;
+    }
     if (act_bf16()) {
         /* ---- Plain bf16 experts: one table per projection of whole experts in expert order
          * (`moe_gemm`, expert e at entry e), so the two loops must not be merged. Each expert is
@@ -1884,6 +1891,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     gin_q = w.h.q;
     gin_s = w.h.s;
     gin_g = w.h.group;
+    bool gin_trunk = true;   /* local: the input is the trunk's own codes (rank VRAM), not `hr` */
     if (a8 && w.h.q8_fed && w.h.q8_rot) {
         /* The trunk's own rotated int8 codes, at its group: no second quantiser. */
         gin_q = w.h.q8;
@@ -1899,6 +1907,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         gin_q = w.hr.cq();
         gin_s = w.hr.cs();
         gin_g = w.hr.cg();
+        gin_trunk = false;
         if (!hr_in) {
             op_hq = rw(b, RAD_OP(b, a8 ? "had_quant_act_i8g" : "had_quant_act_fp8",
                           RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", g.n_embd),
@@ -1922,7 +1931,16 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             return RAD_E_UNSUPPORTED;
         }
     }
-    /* Local (aux device): the routed GEMMs read the host copy of their input (Wire::hin). */
+    /* Local (aux device): the routed GEMMs read the host copy of their input (Wire::hin), or the
+     * block's own `hr` pair, which the architecture declares in host memory for an aux instance.
+     * The trunk's codes (`w.h`) are in the rank's VRAM, which the aux card must never read. */
+    if (aux && gin_trunk && !(w.hin.q8 || w.hin.q)) {
+        fprintf(stderr, "radiance: layer %d: routed experts on the aux device read the trunk's "
+                        "input codes, which live on the rank's card; this expert format needs "
+                        "Wire::hin (a host copy of the routed input), which the architecture "
+                        "does not declare for it\n", l);
+        return RAD_E_UNSUPPORTED;
+    }
     if (aux && (w.hin.q8 || w.hin.q)) {
         gin_src_q = gin_q;
         gin_src_s = gin_s;
