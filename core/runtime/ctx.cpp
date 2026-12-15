@@ -68,6 +68,7 @@ int Ctx::init(const CtxDesc& d) {
 int Ctx::quiesce() {
     if (stream_) RAD_TRY(rad_stream_sync(stream_));
     if (lane1_) RAD_TRY(rad_stream_sync(lane1_));
+    if (aux_stream_) RAD_TRY(rad_stream_sync(aux_stream_));   /* local: the aux card's lane */
     return RAD_OK;
 }
 
@@ -86,6 +87,7 @@ void Ctx::shutdown() {
     kvstage_shutdown(this);
     if (stream_) rad_stream_sync(stream_);
     if (lane1_) rad_stream_sync(lane1_);
+    if (aux_stream_) rad_stream_sync(aux_stream_);   /* local: before the tables and arenas go */
 
     for (PassTape& t : tapes_) tape_drop(t);
     tapes_.clear();
