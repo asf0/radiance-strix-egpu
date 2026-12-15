@@ -162,6 +162,16 @@ and long corpora.
   0, during the warm-up's 8192-token prompt. It is most likely the lane-1 DMA of the aux experts'
   output (`MoeQ::pass_aux`). Restarting fixes it. Not yet fixed.
 - Only `qwen4exp` (routed experts, with shared experts and rotated experts) has an aux path. Other models ignore `aux-device`.
+- The aux card serves a layer's experts the way the rank's card does since 2.9: one grouped GEMM
+  per projection for each rate cohort. A layer with experts at mixed rates works with
+  `aux-split: 0`. Under a split, each side's experts must keep each rate in one run of the expert
+  order. If they don't, the layer is refused by name.
+- Per-expert biases (`experts_gate_up_bias` / `experts_down_bias`) aren't served beside an aux
+  device. Such a layer is refused at load with a message naming it. Flash-Next has none. Use
+  `RADIANCE_AUX_MOE_OFF=1` to run such a model.
+- A prefill step with a prefix-cache checkpoint inside it runs the aux layer's MoE as two passes
+  split at the checkpoint, because the aux card can't read the routed GEMMs' `split` operand. This
+  matches the rank card's arithmetic for a step that ends at the checkpoint.
 - One aux card per process. A fleet can hold several models, but only those that set `aux-device`
   use the card.
 

@@ -783,6 +783,12 @@ struct MoeQ {
     void pass(RadCtx* c, int64_t T, int64_t r0, int64_t rows, bool own_ar = true,
               const Beside* beside = nullptr, bool ext_scatter = false, int par = 0,
               int stage = 0) const;
+    /* The quantised routed GEMMs of one projection (`which`: 0 gate_up, 1 down), one launch a
+     * cohort, over the pass's routing planes `srt` and `eof` (pass() gives Wire::sorted and
+     * Wire::eoff; pass_aux the pair its `par` picks). `sp`: the `split` operand, or null. */
+    void issue_cohorts(RadCtx* c, int which, int64_t rows, rad_buf srt, rad_buf eof,
+                       const RadOperand& in_q, const RadOperand& in_s, const RadOperand& out,
+                       const RadOperand* sp) const;
     /* Local (aux device): the routed GEMMs and the unfolded gather on lane 2, the shared arm on
      * lane 0 beside them, and `op_aux_combine` folding the two on lane 0. */
     void pass_aux(RadCtx* c, int64_t T, int64_t r0, int64_t rows, bool own_ar, bool gate_done,
@@ -1933,6 +1939,15 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         gin_q = a8 ? w.hin.q8 : w.hin.q;
         gin_s = a8 ? w.hin.s8 : w.hin.s;
         if (!gin_q || !gin_s) return RAD_E_INVAL;
+        /* pass_aux copies the source pair's rows verbatim, a scale a `gin_g` of K, and the GEMMs
+         * read the copy at that group: the host pair must be declared at the same one. */
+        const int64_t hin_g = a8 ? w.hin.g8 : w.hin.group;
+        if (hin_g != gin_g) {
+            fprintf(stderr, "radiance: layer %d: the aux device's host copy of the routed input "
+                            "keeps a scale a %lld of K and its source a %lld; declare Wire::hin "
+                            "at the source's group\n", l, (long long)hin_g, (long long)gin_g);
+            return RAD_E_INVAL;
+        }
     }
     /* Local (aux device): the routed GEMMs, the gated quantiser between them, the protected
      * experts and the gather run on the aux card. */
@@ -2396,6 +2411,14 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     auto decl_exp_bias = [&](const char* ckpt, const char* name, int64_t width, rad_buf buf,
                              rad_weight* out_w, rad_op* out_op) -> int {
         if (!ckpt) return RAD_OK;
+        /* Local (aux device): pass_aux issues no bias op, and its weight would be the rank's
+         * card's to hold, which the aux card must not read. */
+        if (aux || aux_part) {
+            fprintf(stderr, "radiance: layer %d: per-expert biases are not served with routed "
+                            "experts on the aux device (RADIANCE_AUX_MOE_OFF=1 keeps them on the "
+                            "rank's card)\n", l);
+            return RAD_E_UNSUPPORTED;
+        }
         if (split || !prot.empty() || !label_ids.empty() || c.expert_ids) {
             fprintf(stderr, "radiance: layer %d: per-expert biases require unsplit, unprotected, "
                             "unrelabelled experts\n", l);
@@ -2600,6 +2623,38 @@ inline int MoeQ::declare_split_combine(RadBuilder* b) {
     return op_aux_add ? RAD_OK : RAD_E_INVAL;
 }
 
+/* One grouped GEMM a projection a cohort, over that cohort's window of the routing counts: `eof`
+ * sliced at its base, as the protected experts' pair does, and its own class runs -- the handles
+ * of a (cohort, class) run are consecutive, so class q's first entry is the place at the cohort's
+ * base + q. One cohort is the single launch this layer always made. The list is built for the
+ * class count this step serves and no more: a table handle is read only for classes that exist,
+ * so a cohort ending near the table's end reads no handle past it. */
+inline void MoeQ::issue_cohorts(RadCtx* c_, int which, int64_t rows, rad_buf srt, rad_buf eof,
+                                const RadOperand& in_q, const RadOperand& in_s,
+                                const RadOperand& out, const RadOperand* sp) const {
+    const std::vector<rad_weight>& wt = which ? w_dn : w_gu;
+    const std::vector<rad_weight>& ws = which ? w_dns : w_gus;
+    const int64_t k = c.top_k;
+    for (const Cohort& co : cohorts) {
+        const int64_t b = co.base;
+        const int64_t nq[4] = { (co.len + ncls - 1) / ncls, (co.len + ncls - 2) / ncls,
+                                (co.len + ncls - 3) / ncls, (co.len + ncls - 4) / ncls };
+        const RadOperand coff = brow_slice(eof, b, co.len + 1, 1);
+        /* `split` only where set, so every other step's operand list carries none. */
+        RadOperand o[16];
+        size_t n = 0;
+        o[n++] = in_q, o[n++] = in_s;
+        for (int q = 0; q < (ncls == 4 ? 4 : 2); ++q) {
+            if (q == 1) o[n++] = brows(srt, rows * k), o[n++] = coff;
+            o[n++] = RAD_WTAB(wt[(size_t)(b + q)], nq[q]);
+            o[n++] = RAD_WTAB(ws[(size_t)(b + q)], nq[q]);
+        }
+        o[n++] = out;
+        if (sp) o[n++] = *sp;
+        rad_issue(c_, co.op[which], o, (int)n, rows);
+    }
+}
+
 inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own_ar,
                        const Beside* beside, bool ext_scatter, int par, int stage) const {
     if (aux && stage == 2) { pass_aux_end(c_, T, r0, rows, own_ar, par); return; }
@@ -2701,10 +2756,13 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     /* The rotated quantisation of the input, when the experts are rotated and the caller did not
      * write it. Unrotated, the GEMM reads `h`'s pair. */
     const bool rot = c.expert_rot != 0;
+    /* Local (aux device, Wire::hin): into the VRAM pair it was declared to write (`gin_src_*`),
+     * which pass_aux then pushes to the host copy the GEMMs read. Issued into the host copy, the
+     * push would overwrite it with the VRAM pair's stale rows. */
     if (op_hq)
         RAD_ISSUE_N(c_, op_hq, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
-                    brow_slice(gin_q, r0, rows, g.n_embd),
-                    brow_slice(gin_s, r0, rows, g.n_embd / gin_g));
+                    brow_slice(gin_src_q ? gin_src_q : gin_q, r0, rows, g.n_embd),
+                    brow_slice(gin_src_s ? gin_src_s : gin_s, r0, rows, g.n_embd / gin_g));
 
     if (aux) {
         pass_aux(c_, T, r0, rows, own_ar,
@@ -2741,41 +2799,15 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         d.sorted = w.sorted; d.eoff = w.eoff; d.aq = gin_q; d.as = gin_s;
         ct_posted = rad_cpu_tail_post(c_, &d) > 0;
     }
-    /* One grouped GEMM a projection a cohort, over that cohort's window of the routing counts:
-     * `eoff` sliced at its base, as the protected experts' pair does, and its own class runs --
-     * the handles of a (cohort, class) run are consecutive, so class q's first entry is the place
-     * at the cohort's base + q. One cohort is the single launch this layer always made. The list
-     * is built for the class count this step serves and no more: a table handle is read only for
-     * classes that exist, so a cohort ending near the table's end reads no handle past it. */
-    auto issue_cohorts = [&](int which, const std::vector<rad_weight>& wt,
-                             const std::vector<rad_weight>& ws, const RadOperand& in_q,
-                             const RadOperand& in_s, const RadOperand& out) {
-        for (const Cohort& co : cohorts) {
-            const int64_t b = co.base;
-            const int64_t nq[4] = { (co.len + ncls - 1) / ncls, (co.len + ncls - 2) / ncls,
-                                    (co.len + ncls - 3) / ncls, (co.len + ncls - 4) / ncls };
-            const RadOperand coff = brow_slice(w.eoff, b, co.len + 1, 1);
-            /* `split` only where set, so every other step's operand list carries none. */
-            RadOperand o[16];
-            size_t n = 0;
-            o[n++] = in_q, o[n++] = in_s;
-            for (int q = 0; q < (ncls == 4 ? 4 : 2); ++q) {
-                if (q == 1) o[n++] = brows(w.sorted, rows * k), o[n++] = coff;
-                o[n++] = RAD_WTAB(wt[(size_t)(b + q)], nq[q]);
-                o[n++] = RAD_WTAB(ws[(size_t)(b + q)], nq[q]);
-            }
-            o[n++] = out;
-            if (split_on) o[n++] = sp;
-            rad_issue(c_, co.op[which], o, (int)n, rows);
-        }
-    };
+    /* One grouped GEMM a projection a cohort (issue_cohorts). */
+    const RadOperand* const spp = split_on ? &sp : nullptr;
     if (act_bf16())
         RAD_ISSUE_N(c_, op_gu, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     RAD_WTAB(w_gu[0], ne), brows(w.sorted, rows * k), brows(w.eoff, ne + 1),
                     brows(w.egu, rows * k));
     else
-        issue_cohorts(0, w_gu, w_gus, brow_slice(gin_q, r0, rows, g.n_embd),
-                      brow_slice(gin_s, r0, rows, g.n_embd / gin_g), brows(w.egu, rows * k));
+        issue_cohorts(c_, 0, rows, w.sorted, w.eoff, brow_slice(gin_q, r0, rows, g.n_embd),
+                      brow_slice(gin_s, r0, rows, g.n_embd / gin_g), brows(w.egu, rows * k), spp);
     if (op_gu_bias)
         RAD_ISSUE_N(c_, op_gu_bias, rows, brows(w.egu, rows * k), RAD_W(w_gu_bias),
                     brows(w.eoff, ne + 1));
@@ -2804,8 +2836,8 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     else
         /* As gate_up: their rows are disjoint and issued in order, so each writes its own and
          * zeroes what no cohort routed. */
-        issue_cohorts(1, w_dn, w_dns, brows(gq_exp.a.cq(), rows * k),
-                      brows(gq_exp.a.cs(), rows * k), brows(w.edn, rows * k));
+        issue_cohorts(c_, 1, rows, w.sorted, w.eoff, brows(gq_exp.a.cq(), rows * k),
+                      brows(gq_exp.a.cs(), rows * k), brows(w.edn, rows * k), spp);
     if (ct_posted) (void)rad_cpu_tail_merge(c_, w.edn, g.n_embd);
     if (op_dn_bias)
         RAD_ISSUE_N(c_, op_dn_bias, rows, brows(w.edn, rows * k), RAD_W(w_dn_bias),
@@ -2913,7 +2945,6 @@ inline void MoeQ::pass_aux(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool
     const rad_buf eof = par && w.eoff2 ? w.eoff2 : w.eoff;
     const int64_t k = c.top_k;
     const bool shared = op_sgate != 0;
-    const int64_t n4[4] = { (n_reg + 3) / 4, (n_reg + 2) / 4, (n_reg + 1) / 4, n_reg / 4 };
 
     /* The routed input codes, written in the rank's VRAM, pushed to this instance's host copy
      * (Wire::hin): one byte a code (int8 or E4M3) and an f32 scale a `gin_g` of K. */
@@ -2935,49 +2966,27 @@ inline void MoeQ::pass_aux(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool
     }
     rad_lane_join(c_, 0, 2);
     rad_lane(c_, 2);
-    if (c.expert_bf16)
+    /* As pass(): the whole-expert arm as one table a projection, else one grouped GEMM a
+     * projection a cohort (issue_cohorts), over this pass's routing planes. No `split`: step()
+     * cuts an aux layer's passes at a checkpoint instead (split_tok is on the rank's card). */
+    if (act_bf16())
         RAD_ISSUE_N(c_, op_gu, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     RAD_WTAB(w_gu[0], c.n_expert), brows(srt, rows * k),
                     brows(eof, c.n_expert + 1), brows(w.egu, rows * k));
-    else if (ncls == 4)
-        RAD_ISSUE_N(c_, op_gu, rows,
-                    brow_slice(gin_q, r0, rows, g.n_embd),
-                    brow_slice(gin_s, r0, rows, g.n_embd / gin_g),
-                    RAD_WTAB(w_gu[0], n4[0]), RAD_WTAB(w_gus[0], n4[0]),
-                    brows(srt, rows * k), brows(eof, n_reg + 1),
-                    RAD_WTAB(w_gu[1], n4[1]), RAD_WTAB(w_gus[1], n4[1]),
-                    RAD_WTAB(w_gu[2], n4[2]), RAD_WTAB(w_gus[2], n4[2]),
-                    RAD_WTAB(w_gu[3], n4[3]), RAD_WTAB(w_gus[3], n4[3]),
-                    brows(w.egu, rows * k));
     else
-        RAD_ISSUE_N(c_, op_gu, rows,
-                    brow_slice(gin_q, r0, rows, g.n_embd),
-                    brow_slice(gin_s, r0, rows, g.n_embd / gin_g),
-                    RAD_WTAB(w_gu[0], n_reg / 2), RAD_WTAB(w_gus[0], n_reg / 2),
-                    brows(srt, rows * k), brows(eof, n_reg + 1),
-                    RAD_WTAB(w_gu[1], n_reg / 2), RAD_WTAB(w_gus[1], n_reg / 2),
-                    brows(w.egu, rows * k));
+        issue_cohorts(c_, 0, rows, srt, eof, brow_slice(gin_q, r0, rows, g.n_embd),
+                      brow_slice(gin_s, r0, rows, g.n_embd / gin_g), brows(w.egu, rows * k),
+                      nullptr);
     gq_exp.step(c_, w.egu, rows * k, 0, rows * k);
-    if (c.expert_bf16)
+    if (act_bf16())
         RAD_ISSUE_N(c_, op_dn, rows, brows(w.eff.x, rows * k), RAD_WTAB(w_dn[0], c.n_expert),
                     brows(srt, rows * k), brows(eof, c.n_expert + 1),
                     brows(w.edn, rows * k));
-    else if (ncls == 4)
-        RAD_ISSUE_N(c_, op_dn, rows,
-                    brows(w.eff.cq(), rows * k), brows(w.eff.cs(), rows * k),
-                    RAD_WTAB(w_dn[0], n4[0]), RAD_WTAB(w_dns[0], n4[0]),
-                    brows(srt, rows * k), brows(eof, n_reg + 1),
-                    RAD_WTAB(w_dn[1], n4[1]), RAD_WTAB(w_dns[1], n4[1]),
-                    RAD_WTAB(w_dn[2], n4[2]), RAD_WTAB(w_dns[2], n4[2]),
-                    RAD_WTAB(w_dn[3], n4[3]), RAD_WTAB(w_dns[3], n4[3]),
-                    brows(w.edn, rows * k));
     else
-        RAD_ISSUE_N(c_, op_dn, rows,
-                    brows(w.eff.cq(), rows * k), brows(w.eff.cs(), rows * k),
-                    RAD_WTAB(w_dn[0], n_reg / 2), RAD_WTAB(w_dns[0], n_reg / 2),
-                    brows(srt, rows * k), brows(eof, n_reg + 1),
-                    RAD_WTAB(w_dn[1], n_reg / 2), RAD_WTAB(w_dns[1], n_reg / 2),
-                    brows(w.edn, rows * k));
+        /* The gated quantiser's output pair, which is not `w.eff`'s int8 one under a codebook
+         * down (declare()'s down_codebook_fp8). */
+        issue_cohorts(c_, 1, rows, srt, eof, brows(gq_exp.a.cq(), rows * k),
+                      brows(gq_exp.a.cs(), rows * k), brows(w.edn, rows * k), nullptr);
     if (op_pgu) {
         /* Behind the down GEMM, which zeroes these rows; the input is the host copy above. */
         const int64_t np = (int64_t)prot.size();
@@ -3083,10 +3092,12 @@ inline void MoeQ::step(RadCtx* c_, const RadBatch* batch, bool ext_scatter) cons
     vl_mask_ = batch->vl_mask;
     const int64_t T = batch->n_tok, ck = batch->ckpt_cut;
     const bool cut = ck > 0 && ck < T && batch->ckpt_cu;
-    if (cut && T > c.rows) {
+    if (cut && (T > c.rows || aux)) {
         /* A checkpoint inside a step wider than a pass: the passes start again at the checkpoint
          * (as HyperConn::read_pieces does), so the rows before it are passed as a chunk ending
-         * there passes them, and the rows after it as the next chunk would. */
+         * there passes them, and the rows after it as the next chunk would. Local (aux device):
+         * at any width, since the aux card cannot read `split` (ckpt_cu is on the rank's card)
+         * and pass_aux issues none. */
         for (int64_t a = 0; a < T; a = ck > a ? ck : T) {
             const int64_t b = ck > a ? ck : T;
             for (int64_t r0 = a; r0 < b; r0 += c.rows)
