@@ -558,7 +558,10 @@ int rad_tools_declare(const LoadedPlugins& lp, const RadModelMeta& meta, const R
     }
 
     Builder b(r, meta, ctx);
-    if (lp.aux_device >= 0) { b.set_aux(&rad_aux_registry(), lp.aux_device); b.set_aux_split(lp.aux_split); }
+    if (lp.aux_device >= 0) {
+        b.set_aux(lp.aux_registry ? lp.aux_registry : &rad_aux_registry(), lp.aux_device);
+        b.set_aux_split(lp.aux_split);
+    }
     if (ref) b.set_reference(ref);
     if (sources) b.set_sources(sources);
     b.set_instances(instances);

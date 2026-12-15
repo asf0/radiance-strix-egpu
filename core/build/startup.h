@@ -43,6 +43,10 @@ struct LoadedPlugins {
      * declares beside one that has it. */
     int                         aux_device = -1;
     int64_t                     aux_split = 0;
+    /* Local: the aux registry declare initialises aux kernels through: an engine's own share of
+     * rad_aux_registry() (so it can release exactly its own instances), or null for the process
+     * aux registry itself, as the tools use. */
+    Registry*                   aux_registry = nullptr;
 
     /* `name@version`, space separated, in hierarchy order; what a benchmark records as the
      * libraries measured. */

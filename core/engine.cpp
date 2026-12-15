@@ -1230,6 +1230,7 @@ Engine::~Engine() {
     for (TableShare& t : table_shares_) table_share_close(&t);
     table_shares_.clear();
     if (reg_) reg_->close();
+    if (aux_reg_) aux_reg_->close();   /* local: this engine's aux kernel instances */
     if (slot_base_ >= 0) rad_engine_release(plugins_.arch_plugin, slot_base_, cfg_.tp);
 }
 

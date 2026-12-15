@@ -484,6 +484,10 @@ private:
     /* This engine's share of the process plugin set (plugin/registry.h, Sharing): its device facts,
      * selection table and kernel instances. Made by load_plugins; plugins_.registry points at it. */
     std::unique_ptr<Registry> reg_;
+    /* Local: this engine's share of the process aux registry (rad_aux_registry), made when
+     * --aux-device is set; plugins_.aux_registry points at it. Holds the aux kernel instances
+     * this engine initialised, which the --aux-split auto redo and teardown release. */
+    std::unique_ptr<Registry> aux_reg_;
     /* This model's resolved plugin options (plugin/options.h): meta_.options points into them, so
      * they are kept as long as the engine. */
     std::shared_ptr<const ResolvedPluginOptions> plugin_options_;

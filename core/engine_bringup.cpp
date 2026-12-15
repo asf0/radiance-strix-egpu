@@ -3506,6 +3506,11 @@ int Engine::start() {
 
     if (cfg_.aux_device >= 0) {
         aux_auto_ = cfg_.aux_split < 0;
+        /* This engine's own view of the process aux registry, as reg_ is of the process set: the
+         * aux kernel instances its declares create are recorded there, so the auto redo and the
+         * teardown release exactly those and never another engine's on the same aux card. */
+        aux_reg_ = rad_aux_registry().share();
+        plugins_.aux_registry = aux_reg_.get();
         plugins_.aux_device = cfg_.aux_device;
         plugins_.aux_split = aux_auto_ ? 0 : cfg_.aux_split;
     }
@@ -3581,11 +3586,10 @@ int Engine::start() {
         /* Local (--aux-split auto): the first declare's kernels released, its programs dropped,
          * then declare and plan again at the split plan() picked. */
         aux_redo_ = false;
-        /* This engine's own instances (its Registry view, Registry::share): the process
-         * registry's would leave them live and touch other engines' in a fleet. The aux registry
-         * is the process's one (rad_aux_registry); one aux card a process. */
+        /* This engine's own instances (its Registry views, Registry::share): the process
+         * registries' would touch other engines' in a fleet, the aux card's included. */
         reg_->fini_instances();
-        rad_aux_registry().fini_instances();
+        if (aux_reg_) aux_reg_->fini_instances();
         for (auto& r : ranks_) r->program = Program{};
         plugins_.aux_split = cfg_.aux_split;
         RAD_TRY(declare());
