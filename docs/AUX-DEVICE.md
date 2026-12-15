@@ -110,7 +110,14 @@ To make the file:
    script prints the rank card's share of routed rows before and after. It is written for
    Flash-Next's 48 layers × 512 experts. `R` at its top only changes the report, not the file.
 
-The engine reorders the routers in place once, and again after every fleet restore.
+The order reaches the engine through upstream's own relabelling (2.9's `MoeQ::Config::expert_ids`
+and `rad_weight_row_order`), the mechanism ERNIE-5.5 uses for its expert order. The loader reads each
+trunk router's rows in slot order at load and on every page-in after a fleet park, so nothing
+reorders them at run time. The file must give every layer a permutation of all its experts. A
+malformed file is ignored with a message, and the engine runs in checkpoint order. Layers with
+plain bf16 experts (Flash-Next IQR-V4 keeps a few in layers 34, 44, 46 and 47) are fine. A container
+whose experts are at mixed rates also needs each side of the split to keep each rate in one run of
+the order, or the layer is refused by name.
 
 ## Environment variables
 
@@ -183,7 +190,6 @@ here need this fork's core:
 - `rad_aux_device`, `rad_aux_split`, `rad_aux_window`
 - `rad_buf_aux_local`
 - `rad_lane_mark`, `rad_lane_wait_mark`, `rad_lane_stream`
-- `rad_weights_epoch`
 
 An aux op is issued on lane 2, the aux card's stream. Buffers the aux card reads must be in the host
 domain, because it never reads the rank's VRAM.

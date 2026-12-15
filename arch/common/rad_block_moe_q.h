@@ -464,11 +464,9 @@ struct MoeQ {
     mutable const int32_t* vl_mask_ = nullptr;
     int    layer = 0;
 
-    /* Local expert e's number in the checkpoint (Config::expert_ids). Local: without expert_ids,
-     * the aux split's hot-first slot order (`perm`, ck()) -- the same mapping expert_ids states,
-     * kept apart until qwen4exp passes it as expert_ids. */
+    /* Local expert e's number in the checkpoint (Config::expert_ids). */
     long long gid(int64_t e) const {
-        return c.expert_ids ? (long long)c.expert_ids[e] : ck(e);
+        return c.expert_ids ? (long long)c.expert_ids[e] : (long long)(c.expert_base + e);
     }
 
     rad_weight w_norm = 0, w_router = 0, w_router_bias = 0, w_sgate = 0;
@@ -803,14 +801,6 @@ struct MoeQ {
      * run on lane 0 beside the aux card's experts; its gather writes `h.x` and `op_aux_add` adds
      * the aux card's `moe`. Declare the partner after this instance, then declare_split_combine. */
     bool   aux_part = false;
-    /* Local (aux split): the checkpoint expert each slot holds, [n_expert_all], or null for slot
-     * e = expert e. Set before declare, on both instances of a split layer, with the router's rows
-     * put in the same order (qwen4exp's hot-first placement). */
-    const int32_t* perm = nullptr;
-    long long ck(int64_t e) const {
-        const int64_t s = c.expert_base + e;
-        return (long long)(perm ? perm[s] : s);
-    }
     const MoeQ* rpart = nullptr;
     rad_op op_aux_add = 0;
     /* Whether a pass of `rows` takes the lane-1 copy of the aux output (Wire::moe_d): split, a

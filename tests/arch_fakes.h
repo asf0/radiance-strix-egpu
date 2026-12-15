@@ -681,7 +681,6 @@ extern "C" int             rad_rank(RadCtx* c)       { return c->rank; }
 /* slot_base + rank, the engine's own rad_slot: a second engine in this process addresses its
  * Model slot. Every other test leaves slot_base zero, so its slot is its rank. */
 extern "C" int             rad_slot(RadCtx* c)       { return c->slot_base + c->rank; }
-extern "C" uint64_t        rad_weights_epoch(RadCtx*) { return 0; }
 extern "C" int             rad_world_size(RadCtx* c) { return c->world; }
 extern "C" int             rad_ctx_wgp_count(RadCtx*) { return 32; }
 /* The context itself, so a copy issued on the step's stream is recorded in it (rad_memcpy_async). */

@@ -239,10 +239,9 @@ struct Model {
     int64_t aux_r = 0;     /* local: routed experts per layer on the rank's card (split) */
     /* Local (aux split, RADIANCE_AUX_PERM): per trunk layer, the checkpoint expert each slot holds,
      * coldest first, so the slots on the rank's card (the last aux_r) hold the hottest experts.
-     * The router's rows are put in slot order once, before the first step (perm_router). */
+     * Both instances take it as MoeQ::Config::expert_ids and the router is read in slot order
+     * (rad_weight_row_order), so the loader lays it out so at load and at every restore. */
     std::vector<std::vector<int32_t>> perm;
-    bool    perm_done = false;
-    uint64_t perm_epoch = 0;   /* rad_weights_epoch when the routers were reordered */
     rad_buf b_sorted_r = 0, b_eoff_r = 0, b_ecnt_r = 0, b_egu_r = 0, b_edn_r = 0;
     ActQ  a_eff_r{};
 
@@ -1741,12 +1740,31 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             mi.cfg.n_expert = nb;
             mi.shared = nullptr; mi.shared_gate = nullptr;
             lay.mlp.rpart = &lay.mlp_r;
-            if (!m.perm.empty()) lay.mlp.perm = lay.mlp_r.perm = m.perm[(size_t)l].data();
+            /* Hot-first: local expert e of each instance is slot expert_base + e, which holds
+             * checkpoint expert perm[l][expert_base + e] (MoeQ::Config::expert_ids). */
+            const int32_t* const ord = m.perm.empty() ? nullptr : m.perm[(size_t)l].data();
+            if (ord && (int64_t)m.perm[(size_t)l].size() != m.moecfg.n_expert_all) {
+                fprintf(stderr, "radiance: qwen4exp: RADIANCE_AUX_PERM gives layer %lld %zu experts "
+                                "and the router scores %lld\n", (long long)l,
+                        m.perm[(size_t)l].size(), (long long)m.moecfg.n_expert_all);
+                return RAD_E_INVAL;
+            }
+            mi.cfg.expert_ids = ord;
             RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, mi, false, false, kArNone,
                                          lay.hc_ffn.op_ar_write != 0));
+            /* The router (this instance's; the partner routes externally) read in slot order:
+             * declared row s is the checkpoint's row perm[l][s], so label s scores the expert slot
+             * s holds. The loader copies the rows so at load and on every page-in after a fleet
+             * park (core/format/share.cpp), so nothing reorders them at run time. */
+            if (ord) {
+                if (!lay.mlp.w_router) return RAD_E_INVAL;
+                RAD_ARCH_TRY(rad_weight_row_order(b, lay.mlp.w_router, ord,
+                                                  m.moecfg.n_expert_all));
+            }
             MoeQ::Src mr = ms;
             mr.cfg.n_expert    = m.moecfg.n_expert - nb;
             mr.cfg.expert_base = nb;
+            mr.cfg.expert_ids  = ord ? ord + nb : nullptr;
             MoeQ::Wire wr = mw;
             wr.hr = m.a_hr;
             wr.hin = ActQ{};   /* the rank's experts read the VRAM codes */
@@ -2587,38 +2605,10 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
     wflush();
 }
 
-/* RADIANCE_AUX_PERM: each trunk router's rows in slot order (row s = the checkpoint expert slot s
- * holds), once, before anything reads them: the router then ranks slots. */
-static void perm_router(RadCtx* c, Model& m) {
-    m.perm_done = true;
-    m.perm_epoch = rad_weights_epoch(c);
-    const int64_t ne = m.moecfg.n_expert, ncol = m.g.n_embd;
-    std::vector<uint16_t> a((size_t)(ne * ncol)), o((size_t)(ne * ncol));
-    const RadStream s = rad_stream(c);
-    for (size_t l = 0; l < m.layers.size() && l < m.perm.size(); ++l) {
-        void* p = rad_weight_ptr(c, m.layers[l].mlp.w_router);
-        const size_t bytes = a.size() * sizeof(uint16_t);
-        if (!p || rad_stream_sync(s) != RAD_OK || rad_memcpy_async(a.data(), p, bytes, s) != RAD_OK ||
-            rad_stream_sync(s) != RAD_OK) {
-            rad_step_fail(c, "qwen4exp: RADIANCE_AUX_PERM: cannot read a router to reorder it");
-            return;
-        }
-        for (int64_t e = 0; e < ne; ++e)
-            std::memcpy(&o[(size_t)(e * ncol)], &a[(size_t)m.perm[l][(size_t)e] * ncol],
-                        (size_t)ncol * sizeof(uint16_t));
-        if (rad_memcpy_async(p, o.data(), bytes, s) != RAD_OK || rad_stream_sync(s) != RAD_OK) {
-            rad_step_fail(c, "qwen4exp: RADIANCE_AUX_PERM: cannot write a reordered router");
-            return;
-        }
-    }
-}
-
 static void step(RadCtx* c, const RadBatch* batch) {
     Model& m = g_model[rad_slot(c)];
     const Geom& g = m.g;
     const int64_t T = batch->n_tok;
-    /* Again after a restore: it read the routers back from the container in checkpoint order. */
-    if (!m.perm.empty() && (!m.perm_done || m.perm_epoch != rad_weights_epoch(c))) perm_router(c, m);
 
     /* An encoder pass runs only the vision tower (RadBatch::enc). */
     if (batch->enc) {

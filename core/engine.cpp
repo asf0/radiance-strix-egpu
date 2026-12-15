@@ -52,7 +52,6 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-extern "C" void rad_weights_epoch_bump(int slot);   /* core/runtime/issue.cpp (local: rad_weights_epoch) */
 
 namespace rad {
 
@@ -917,9 +916,6 @@ int Engine::page_back_in(int64_t* left) {
                          elastic_why.c_str());
         return erc;
     }
-    /* Local: the weights are as the container lays them out again (rad_weights_epoch). */
-    if (slot_base_ >= 0)
-        for (int i = 0; i < (int)ranks_.size(); ++i) rad_weights_epoch_bump(slot_base_ + i);
     /* The elastic KV pool was discarded on park and re-backed with fresh, uninitialised pages.
      * Re-initialise the kvstream residency maps and control counters carved out of it on every
      * rank (as configure_kv does at bring-up) and reset stream_prev_ so cumulative counter deltas
