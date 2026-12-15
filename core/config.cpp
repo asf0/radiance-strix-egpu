@@ -1345,7 +1345,9 @@ const std::vector<ConfigOpt>& config_opts() {
                 parse_api_key_env, [](const Config& c) { return or_none(c.api_key_env, "not used"); }),
         opt_flag("--api-key-remote-only",
                 "local: ask the --api-key of other machines only; a loopback socket passes\n"
-                "                                    keyless and meets the loopback-only routes' local-operator rule",
+                "                                    keyless (unless it carries X-Forwarded-For / Forwarded / X-Real-IP\n"
+                "                                    or a foreign Origin) and meets the loopback-only routes'\n"
+                "                                    local-operator rule; refused with --trusted-proxy",
                 &Config::api_key_remote_only),
         opt_custom("--allow-host", "NAME",
                 "a Host name the keyless loopback-only routes (/diagnostics,\n"
@@ -1889,6 +1891,16 @@ int config_parse(int argc, char** argv, Config* c) {
         RAD_ERR("%s and --api-key (server.api-key / server.api-key-env) are both set: the "
                 "first opens every keyless loopback-only route to remote clients and only makes "
                 "sense with no API key; remove one of them", g_keyless_remote_flag);
+        return RAD_E_INVAL;
+    }
+
+    /* Local: --api-key-remote-only lets the machine itself in keyless. A trusted proxy is by
+     * definition something relaying other machines' clients, so the two together are a
+     * misunderstanding; refuse rather than guess which one was meant. */
+    if (c->api_key_remote_only && !c->trusted_proxies.empty()) {
+        RAD_ERR("--api-key-remote-only and --trusted-proxy are both set: a trusted proxy relays "
+                "remote clients, which --api-key-remote-only would let through keyless when the "
+                "proxy runs on this machine; remove one of them");
         return RAD_E_INVAL;
     }
 

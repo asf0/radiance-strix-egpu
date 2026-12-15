@@ -743,11 +743,24 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
 
     const std::string api_key = o.api_key;
     const bool cors = o.cors;
-    /* Local (--api-key-remote-only): the socket, never the attributed caller, decides. */
+    /* Local (--api-key-remote-only): the socket, never the attributed caller, decides -- and
+     * only for a caller that is the machine itself. A loopback socket that carries a forwarding
+     * header (a localhost reverse proxy or tunnel relaying someone else) or a foreign Origin (a
+     * browser page on another site) is treated as remote and must send the key. llama-swap on
+     * the same box sends neither and stays keyless. (--trusted-proxy is refused with the flag,
+     * config.cpp.) */
     const bool remote_only = o.api_key_remote_only;
     auto loopback_socket = [](const httplib::Request& q) {
+        if (q.has_header("X-Forwarded-For") || q.has_header("Forwarded") ||
+            q.has_header("X-Real-IP"))
+            return false;
         HttpRequest r;
         r.raw_peer = q.remote_addr + ":" + std::to_string(q.remote_port);
+        if (q.has_header("Origin")) {
+            r.headers["Origin"] = q.get_header_value("Origin");
+            r.headers["Host"] = q.get_header_value("Host");
+            if (r.is_cross_origin()) return false;
+        }
         return r.peer_is_loopback();
     };
     const std::vector<std::string> trusted = o.trusted_proxies;
@@ -1021,7 +1034,8 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
                 return refuse(403, "permission_error",
                               "a page on another origin may not open this socket (--no-cors)");
         }
-        /* Local (--api-key-remote-only): a loopback socket passes keyless. */
+        /* Local (--api-key-remote-only): a loopback socket with no forwarding header and no
+         * foreign Origin passes keyless. */
         if (!api_key.empty() && !(remote_only && loopback_socket(q)) && !socket_key_ok(q))
             return refuse(401, "authentication_error", "invalid api key");
         return true;

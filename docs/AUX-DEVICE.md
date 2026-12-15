@@ -67,7 +67,7 @@ One server key:
 
 | key / flag | meaning |
 |---|---|
-| `api-key-remote-only` / `--api-key-remote-only` | With `api-key` set, callers on loopback need no key. Every other address must send it. This lets a local proxy such as llama-swap reach the server keyless while the LAN still needs the key. Loopback callers still go through the local-operator checks (loopback socket, local Host, no foreign Origin). |
+| `api-key-remote-only` / `--api-key-remote-only` | With `api-key` set, callers on loopback need no key. Every other address must send it. This lets a local proxy such as llama-swap reach the server keyless while the LAN still needs the key. A loopback caller that carries `X-Forwarded-For` / `Forwarded` / `X-Real-IP` (a local reverse proxy or tunnel) or a foreign `Origin` (a browser page) counts as remote and needs the key; refused together with `--trusted-proxy`. Keyless loopback callers still go through the local-operator checks (loopback socket, local Host, no foreign Origin) on the admin routes. |
 
 A Flash-Next entry, as the R9700 + 8060S fleet runs it (see `docs/MULTIMODEL.md` for fleets):
 
