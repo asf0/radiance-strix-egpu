@@ -1503,12 +1503,12 @@ int Ctx::host_join_wait(bool drain) {
     ++n_host_syncs_;
     if (drain) {
         ++n_host_drains_;
-        RAD_TRY(rad_stream_sync(cur_stream()));
-        host_touch_pending_[lane_] = false;
-        if (lane1_) {
-            RAD_TRY(rad_stream_sync(lane_ ? stream_ : lane1_));
-            host_touch_pending_[lane_ ^ 1] = false;
-        }
+        /* Every built stream, whichever lane issues: an untracked operand may be any lane's
+         * (local: lane 2, the aux card's stream, reads and writes host memory too). */
+        RAD_TRY(rad_stream_sync(stream_));
+        if (lane1_) RAD_TRY(rad_stream_sync(lane1_));
+        if (aux_stream_) RAD_TRY(rad_stream_sync(aux_stream_));
+        for (bool& t : host_touch_pending_) t = false;
         return RAD_OK;
     }
     for (int l = 0; l < 3; ++l) {
